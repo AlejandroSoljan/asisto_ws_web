@@ -1,6 +1,6 @@
 /*script:app_asisto*/
-/*version: 4.05.46-gpn.1 01/12/2026   */
-const ASISTO_SCRIPT_VERSION = '4.05.46-gpn.1';
+/*version: 4.05.46 01/12/2026   */
+const ASISTO_SCRIPT_VERSION = '4.05.46';
 try {
   console.log(`[BOOT] app_asisto version=${ASISTO_SCRIPT_VERSION} file=${__filename} pid=${process.pid}`);
 } catch {}
@@ -417,7 +417,6 @@ class BaileysCompatClient extends EventEmitter {
     super();
     this.__transport = 'baileys';
     this.clientId = String(options.clientId || 'asisto');
-    this.tenantId = options.tenantId;
     this.authDir = String(options.authDir || '');
     this.info = { me: { user: '' } };
     this.pupPage = null;
@@ -491,7 +490,7 @@ class BaileysCompatClient extends EventEmitter {
       ? b.makeCacheableSignalKeyStore(state.keys, BAILEYS_SILENT_LOGGER)
       : state.keys;
 
-    const versionOptions = await require('./gpn_socket_version').gpnSocketVersion(b, this.tenantId);
+    const versionOptions = await require('./baileys_socket_version').getSocketVersion(b);
     const socket = makeWASocket({
       ...versionOptions,
       auth: { creds: state.creds, keys: authKeys },
@@ -5944,7 +5943,6 @@ async function createClientIfNeeded(opts = {}) {
 
   if (engine === 'baileys') {
     client = new BaileysCompatClient({
-      tenantId,
       clientId,
       authDir: getBaileysAuthSessionDir(clientId)
     });

@@ -5,8 +5,7 @@ const verifiedVersion = [2, 3000, 1056685290];
 let cachedVersion;
 let refreshAfter = 0;
 
-async function gpnSocketVersion(baileys, tenantId) {
-  if (tenantId !== 'GPN') return {};
+async function getSocketVersion(baileys) {
   if (Date.now() >= refreshAfter) {
     try {
       const result = await baileys.fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8000) });
@@ -20,11 +19,11 @@ async function gpnSocketVersion(baileys, tenantId) {
     } catch {
       cachedVersion ??= verifiedVersion;
       refreshAfter = Date.now() + 5 * 60 * 1000;
-      console.log('[BAILEYS] GPN: se usa la ultima revision conocida.');
+      console.log('[BAILEYS] se usa la ultima revision conocida.');
     }
   }
-  console.log('[BAILEYS] GPN WA Web version=' + cachedVersion.join('.'));
+  console.log('[BAILEYS] WA Web version=' + cachedVersion.join('.'));
   return { version: cachedVersion };
 }
 
-module.exports = { gpnSocketVersion };
+module.exports = { getSocketVersion };
