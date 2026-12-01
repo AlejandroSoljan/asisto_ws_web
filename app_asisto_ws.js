@@ -1,6 +1,6 @@
 /*script:app_asisto*/
-/*version: 4.05.47 01/12/2026   */
-const ASISTO_SCRIPT_VERSION = '4.05.47';
+/*version: 4.05.49 01/12/2026   */
+const ASISTO_SCRIPT_VERSION = '4.05.49';
 try {
   console.log(`[BOOT] app_asisto version=${ASISTO_SCRIPT_VERSION} file=${__filename} pid=${process.pid}`);
 } catch {}
