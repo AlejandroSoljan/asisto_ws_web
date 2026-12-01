@@ -27,6 +27,7 @@ const col = {
   }
 };
 const context = {
+  require: require('node:module').createRequire(path.join(__dirname, '..', 'app_asisto_ws.js')),
   ensureMongo: async () => true,
   apiMensajesConfirmacionCollection: () => col,
   apiMensajesConfirmacionId: (nroTel) => `RVL:5493462239802:${nroTel}`,

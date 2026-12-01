@@ -7580,6 +7580,7 @@ async function guardarPendienteConfirmacionApiMensajes(nroTel, data) {
       updatedAt: now
     };
 
+    if (item.content) item.contentHuella = huellaDocumentoPendienteApiMensajes(to, item);
     await col.updateOne(
       { _id: apiMensajesConfirmacionId(to) },
       {
@@ -7813,13 +7814,30 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
         let contentNombre = item.content_nombre;
         if (contentNombre == null || contentNombre === '') contentNombre = 'archivo';
         const msj = String(item.msj || '');
-        const contenido = item.content;
+        let contenido = item.content;
         let sentApiMensaje = null;
-        const huellaDocumento = contenido != null && String(contenido) !== ''
-          ? huellaDocumentoPendienteApiMensajes(to, item)
-          : '';
+        let huellaDocumento = item.contentHuella || (contenido ? huellaDocumentoPendienteApiMensajes(to, item) : '');
         let envioYaRegistrado = !!item.envioCompletadoAt ||
           await pendienteYaRegistradoComoEnviadoApiMensajes(to, idDest, idRenglon);
+        // Legacy records need the original digest for cross-ID deduplication.
+        // Save it once so subsequent uncertain-send checks need only metadata.
+        if (!envioYaRegistrado && item.contentDeferred && !huellaDocumento) {
+          const stored = await require('./pending_document_reads').readAttachment(col, doc, pendingKey, item);
+          if (!stored) continue;
+          contenido = stored.content;
+          huellaDocumento = huellaDocumentoPendienteApiMensajes(to, stored);
+          if (!huellaDocumento) throw new Error('No se pudo verificar la huella del adjunto');
+          if (!Array.isArray(doc.pendientes)) {
+            const field = 'pendientes.' + pendingKey;
+            const saved = await col.updateOne({
+              _id: doc._id, [field + '.id_msj_dest']: idDest,
+              [field + '.id_msj_renglon']: idRenglon, [field + '.guardadoAt']: stored.guardadoAt ?? null,
+              [field + '.updatedAt']: stored.updatedAt ?? null,
+              [field + '.contentHuella']: { $in: [null, huellaDocumento] }
+            }, { $set: { [field + '.contentHuella']: huellaDocumento } });
+            if (saved?.matchedCount !== 1) continue;
+          }
+        }
         if (!envioYaRegistrado && huellaDocumento) {
           const envioPersistido = await envioDocumentoPorHuellaApiMensajes(doc._id, huellaDocumento);
           if (envioPersistido?.wsId) {
@@ -7891,6 +7909,13 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
             continue;
           }
           if (!envioYaRegistrado) {
+          // Load before the claim: a failed read must never create an uncertain
+          // reservation or turn an attachment into a text-only send.
+          if (item.contentDeferred && !contenido) {
+            const stored = await require('./pending_document_reads').readAttachment(col, doc, pendingKey, item);
+            if (!stored || huellaDocumentoPendienteApiMensajes(to, stored) !== huellaDocumento) continue;
+            contenido = stored.content;
+          }
           const claimAt = new Date();
           const claim = await col.updateOne(
             {
@@ -7898,6 +7923,7 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
               exclusionPermanente: { $ne: true },
               ...(doc.estado === 'aceptado' ? { estado: 'aceptado' } : {}),
               [`pendientes.${pendingKey}`]: { $exists: true },
+              ...(item.contentDeferred && !Array.isArray(doc.pendientes) ? { [`pendientes.${pendingKey}.contentHuella`]: huellaDocumento } : {}),
               [`pendientes.${pendingKey}.envioCompletadoAt`]: { $exists: false },
               [`pendientes.${pendingKey}.envioClaimedAt`]: { $exists: false }
             },
@@ -8033,7 +8059,7 @@ async function procesarPendientesConfirmacionApiMensajes(phoneCandidates, accion
     if (!col) return { total: 0, ok: 0 };
     const query = queryConfirmacionApiMensajesByPhones(phoneCandidates);
     if (!query) return { total: 0, ok: 0 };
-    const docs = await col.find(query).limit(20).toArray();
+    const docs = await col.find(query, { projection: require('./pending_document_reads').projection }).limit(20).toArray();
     let total = 0, ok = 0;
     for (const doc of docs) {
       const res = await procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo);
@@ -8065,7 +8091,13 @@ async function procesarTimeoutsPendientesConfirmacionApiMensajes() {
       pendientes: { $exists: true, $nin: [null, {}] },
       exclusionPermanente: { $ne: true },
       'deferredApi.active': { $ne: true }
-    }).limit(50).toArray();
+    }, { projection: {
+      pedidoAt: 1, pendientesUpdatedAt: 1, exclusionPermanente: 1, 'deferredApi.active': 1,
+      pendientes: { $cond: [
+        { $isArray: '$pendientes' }, { $map: { input: '$pendientes', in: true } },
+        { $map: { input: { $objectToArray: '$pendientes' }, as: 'entry', in: '$$entry.k' } }
+      ] }
+    } }).limit(50).toArray();
 
     for (const doc of docs) {
       if (!doc.pendientes || typeof doc.pendientes !== 'object' || !Object.keys(doc.pendientes).length ||
@@ -8073,7 +8105,8 @@ async function procesarTimeoutsPendientesConfirmacionApiMensajes() {
       const now = new Date();
       const scheduled = await col.updateOne(
         { _id: doc._id, estado: 'pendiente', pedidoAt: doc.pedidoAt,
-          pendientes: doc.pendientes,
+          pendientes: { $exists: true, $nin: [null, {}, []] },
+          pendientesUpdatedAt: doc.pendientesUpdatedAt ?? null,
           exclusionPermanente: { $ne: true }, 'deferredApi.active': { $ne: true } },
         { $set: { 'deferredApi.active': true, 'deferredApi.nextAt': now,
           'deferredApi.reason': 'solicitud_sin_respuesta_reintentar', 'deferredApi.updatedAt': now } }
@@ -8188,7 +8221,7 @@ async function guardarLoteRecibidoApiMensajes(unidades) {
     try {
       existente = await col.findOne(
         { _id: apiMensajesConfirmacionId(nroTel) },
-        { projection: { pendientes: 1, pedidoAt: 1, estado: 1 } }
+        { projection: require('./pending_document_reads').projection }
       );
     } catch (e) {
       try { EscribirLog('[API_MENSAJES] error leyendo deduplicacion nro=' + nroTel + ': ' + String(e?.message || e), 'error'); } catch {}
@@ -8214,7 +8247,7 @@ async function guardarLoteRecibidoApiMensajes(unidades) {
         }
         continue;
       }
-      set[`pendientes.${k}`] = {
+      const item = {
         key: k,
         tenantId: apiMensajesConfirmacionTenantId(),
         numeroFrom: apiMensajesConfirmacionNumeroFrom(),
@@ -8230,6 +8263,8 @@ async function guardarLoteRecibidoApiMensajes(unidades) {
         guardadoAt: now,
         updatedAt: now
       };
+      if (item.content) item.contentHuella = huellaDocumentoPendienteApiMensajes(nroTel, item);
+      set[`pendientes.${k}`] = item;
     }
     try {
       await col.updateOne(
@@ -8351,7 +8386,7 @@ async function recuperarDiferidosApiMensajes() {
     allowed: async () => String(localWsPanelState) === 'online' &&
       !await isWwebMessagesBlockedSafe() && (await getConsultaMensajesScheduleStatus()).allowed,
     process: async snapshot => {
-      const doc = require('./technical_exclusion').effectiveDocument(await col.findOne({ _id: snapshot._id }));
+      const doc = require('./technical_exclusion').effectiveDocument(await col.findOne({ _id: snapshot._id }, { projection: require('./pending_document_reads').projection }));
       if (!doc) return true;
       const items = pendientesConfirmacionApiMensajesArray(doc);
       if (!items.length) return true;
@@ -8366,8 +8401,8 @@ async function recuperarDiferidosApiMensajes() {
       const item = items.find(i => requiereConfirmacionPrioridadApiMensajes(i.prioridad)) || items[0];
       const permiso = await estadoConfirmacionApiMensajes(doc.nroTel, item.agente_id_desc_msj, item.prioridad);
       if (permiso.autorizado) {
-        await procesarPendientesDocConfirmacionApiMensajes(await col.findOne({ _id: doc._id }), 'E', 'recuperacion_diferida');
-        const latest = await col.findOne({ _id: doc._id });
+        await procesarPendientesDocConfirmacionApiMensajes(await col.findOne({ _id: doc._id }, { projection: require('./pending_document_reads').projection }), 'E', 'recuperacion_diferida');
+        const latest = await col.findOne({ _id: doc._id }, { projection: require('./pending_document_reads').projection });
         return !pendientesConfirmacionApiMensajesArray(latest).length;
       }
       return permiso.solicitudEnviada === true || permiso.motivo === 'pendiente';
@@ -8411,7 +8446,8 @@ async function recuperarLotePersistidoApiMensajes() {
     // garantiza que los aceptados y los contactos nuevos no queden desplazados
     // por decenas de confirmaciones pendientes antiguas.
     const grupos = [];
-    grupos.push(await col.find({ ...baseQuery, estado: 'aceptado', pendientes: { $exists: true, $ne: {} } }).limit(10).toArray());
+    grupos.push(await col.find({ ...baseQuery, estado: 'aceptado', pendientes: { $exists: true, $ne: {} } },
+      { projection: require('./pending_document_reads').projection }).limit(10).toArray());
     const docsById = new Map();
     for (const grupo of grupos) {
       for (const doc of (Array.isArray(grupo) ? grupo : [])) {
@@ -8492,7 +8528,7 @@ async function recuperarLotePersistidoApiMensajes() {
         primerItem.prioridad
       );
       if (permiso.autorizado) {
-        const actualizado = await col.findOne({ _id: doc._id });
+        const actualizado = await col.findOne({ _id: doc._id }, { projection: require('./pending_document_reads').projection });
         await procesarPendientesDocConfirmacionApiMensajes(actualizado || doc, 'E', 'recuperacion_lote');
       }
     }
@@ -8982,7 +9018,7 @@ async function estadoConfirmacionApiMensajes(nroTel, descripcion = '', prioridad
   const now = new Date();
   const _id = apiMensajesConfirmacionId(to);
   const reenviarMs = Math.max(0, Number(api_mensajes_confirmacion_reenviar_ms) || 0);
-  let doc = require('./technical_exclusion').effectiveDocument(await col.findOne({ _id }));
+  let doc = require('./technical_exclusion').effectiveDocument(await col.findOne({ _id }, { projection: { pendientes: 0, documentosEnviados: 0 } }));
   const solicitudVigente = apiMensajesConfirmacionSolicitudVigente(doc);
 
   if (doc?.exclusionPermanente === true) {
@@ -9042,7 +9078,7 @@ async function estadoConfirmacionApiMensajes(nroTel, descripcion = '', prioridad
   if (doc && doc.estado === 'pendiente') {
     const noValidaDetectada = await detectarNoValidaConfirmacionApiMensajesEnChat(to, doc);
     if (noValidaDetectada) {
-      doc = await col.findOne({ _id });
+      doc = await col.findOne({ _id }, { projection: { pendientes: 0, documentosEnviados: 0 } });
       await procesarPendientesConfirmacionApiMensajes([to], 'C', 'cancelar_cliente');
       return {
         autorizado: false,
@@ -9054,7 +9090,7 @@ async function estadoConfirmacionApiMensajes(nroTel, descripcion = '', prioridad
     }
     const okDetectado = await detectarOkConfirmacionApiMensajesEnChat(to, doc);
     if (okDetectado) {
-      doc = await col.findOne({ _id });
+      doc = await col.findOne({ _id }, { projection: { pendientes: 0, documentosEnviados: 0 } });
       await procesarPendientesConfirmacionApiMensajes([to], 'E', 'aceptado_chat_history');
       if (apiMensajesConfirmacionAceptada(doc)) {
         return { autorizado: true, motivo: 'aceptado_chat_history', doc };
