@@ -24,6 +24,8 @@ function setup(doc, validezMs = 86400000, tenantId = 'RVL') {
     updateOne: async (_query, update) => { updates.push(update); return { matchedCount: 1 }; },
   };
   const context = {
+    require: require('node:module').createRequire(path.join(__dirname, '..', 'app_asisto_ws.js')),
+    solicitudPrioridadBloqueada: () => false,
     tenantId,
     api_mensajes_confirmacion_habilitada: true,
     api_mensajes_requerir_contacto_o_historial: false,

@@ -1,6 +1,6 @@
 /*script:app_asisto*/
-/*version: 4.05.46 01/12/2026   */
-const ASISTO_SCRIPT_VERSION = '4.05.46';
+/*version: 4.05.47 01/12/2026   */
+const ASISTO_SCRIPT_VERSION = '4.05.47';
 try {
   console.log(`[BOOT] app_asisto version=${ASISTO_SCRIPT_VERSION} file=${__filename} pid=${process.pid}`);
 } catch {}
@@ -594,6 +594,15 @@ class BaileysCompatClient extends EventEmitter {
       try {
         const messages = Array.isArray(event.messages) ? event.messages : [];
         for (const raw of messages) {
+          if (!raw?.message && raw?.key?.id && raw.key.fromMe === false && raw.messageStubType != null &&
+              raw.messageStubType === this._baileys?.proto?.WebMessageInfo?.StubType?.CIPHERTEXT) {
+            const peer = this._messageRemoteJid(raw);
+            if (/@(?:s\.whatsapp\.net|lid)$/i.test(peer)) {
+              EscribirLog('[BAILEYS] mensaje entrante pendiente de descifrar chat=' + peer +
+                ' id=' + raw.key.id + ' timestamp=' + String(raw.messageTimestamp || ''), 'event');
+            }
+            continue;
+          }
           if (!raw?.key?.id || !raw?.message) continue;
           const wrapped = this._cacheAndWrap(raw);
           // append suele ser historial/sync; no debe disparar el bot.
@@ -633,10 +642,10 @@ class BaileysCompatClient extends EventEmitter {
     socket.ev.on('messaging-history.set', async (history = {}) => {
       try {
         for (const c of (history.contacts || [])) this._cacheContact(c);
+        for (const map of (history.lidPnMappings || [])) this._rememberLidMapping(map);
         for (const m of (history.messages || [])) {
           if (m?.key?.id && m?.message) this._cacheAndWrap(m);
         }
-        for (const map of (history.lidPnMappings || [])) this._rememberLidMapping(map);
       } catch (e) {
         try { console.log('[BAILEYS] history cache error:', e?.message || e); } catch {}
       }
@@ -989,12 +998,14 @@ class BaileysCompatClient extends EventEmitter {
       _data: { id: jid },
       async fetchMessages(options = {}) {
         const limit = Math.max(1, Number(options.limit || 50) || 50);
-        let list = self._messagesByChat.get(jid) || [];
-        if (!list.length && /@s\.whatsapp\.net$/i.test(jid)) {
-          const lid = self._pnToLid.get(jid);
-          if (lid) list = self._messagesByChat.get(lid) || [];
+        const list = self._messagesByChat.get(jid) || [];
+        const alias = self._pnToLid.get(jid);
+        const byId = new Map();
+        for (const raw of [...(self._messagesByChat.get(alias) || []), ...list]) {
+          if (self._messageRemoteJid(raw) === jid || !alias) byId.set(raw.key.id, raw);
         }
-        return list.slice(-limit).reverse().map((raw) => self._findCachedWrappedMessage(raw?.key?.id) || self._wrapMessage(raw));
+        return [...byId.values()].sort((a, b) => Number(b.messageTimestamp) - Number(a.messageTimestamp))
+          .slice(0, limit).map(raw => self._wrapMessage(raw));
       }
     };
   }
@@ -7358,6 +7369,12 @@ function addUniquePhoneCandidate(list, value) {
 }
 
 async function phoneCandidatesConfirmacionApiMensajes(message) {
+  if (client?.__transport === 'baileys') {
+    const from = baileysToJid(message?.from || message?._data?.from || '');
+    const resolved = /@lid$/i.test(from) ? await client._resolvePnForLid(from) : from;
+    const phone = /^(\d+)@s\.whatsapp\.net$/i.exec(resolved);
+    return phone ? [phone[1]] : [];
+  }
   const out = [];
   try {
     const resolved = onlyDigits(await resolvePhoneFromIncomingMessage(message));
@@ -7878,6 +7895,8 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
           const claim = await col.updateOne(
             {
               _id: doc._id,
+              exclusionPermanente: { $ne: true },
+              ...(doc.estado === 'aceptado' ? { estado: 'aceptado' } : {}),
               [`pendientes.${pendingKey}`]: { $exists: true },
               [`pendientes.${pendingKey}.envioCompletadoAt`]: { $exists: false },
               [`pendientes.${pendingKey}.envioClaimedAt`]: { $exists: false }
@@ -8360,6 +8379,8 @@ async function recuperarDiferidosApiMensajes() {
   });
 }
 
+const recuperarConfirmacionesBaileys = require('./baileys_pending_confirmations').createRecovery();
+
 async function recuperarLotePersistidoApiMensajes() {
   try {
     if (!await ensureMongo()) return { error: 'backend_no_disponible' };
@@ -8370,6 +8391,22 @@ async function recuperarLotePersistidoApiMensajes() {
       numeroFrom: apiMensajesConfirmacionNumeroFrom(),
       pendientes: { $exists: true }
     };
+    if (client?.__transport === 'baileys' && api_mensajes_confirmacion_habilitada === true &&
+        await client.getState() === 'CONNECTED' && !lastPolicyBlocked &&
+        localWsPanelState !== 'paused' && !await isWwebMessagesBlockedSafe()) {
+      try {
+        await recuperarConfirmacionesBaileys({
+          collection: col, identity: { tenantId: baseQuery.tenantId, numeroFrom: baseQuery.numeroFrom }, client,
+          valid: apiMensajesConfirmacionSolicitudVigente, isOk: respuestaConfirmaApiMensajes,
+          isOptOut: body => respuestaCancelaApiMensajes(body) || respuestaBajaApiMensajes(body),
+          allowed: isIncomingClientAllowedLocal, acceptedFields: buildSetAceptadoConfirmacionApiMensajes,
+          onAccepted: (doc, reply) => EscribirLog('[API_MENSAJES_CONFIRMACION] OK recuperado de historial de Baileys, nro=' +
+            doc.nroTel + ' id=' + reply.id, 'event')
+        });
+      } catch (e) {
+        EscribirLog('[API_MENSAJES_CONFIRMACION] error recuperando respuestas del historial: ' + String(e?.message || e), 'error');
+      }
+    }
     // El backend remoto limita el tamaño de cada lectura. Consultar por estado
     // garantiza que los aceptados y los contactos nuevos no queden desplazados
     // por decenas de confirmaciones pendientes antiguas.
@@ -8832,23 +8869,22 @@ async function detectarOkConfirmacionApiMensajesEnChat(nroTel, doc) {
       if (m?.fromMe === true && !respuestaConfirmaApiMensajes(body)) continue;
 
       const msgMs = getWhatsappMessageTimestampMs(m);
-      if (pedidoMs && msgMs && msgMs < (pedidoMs - 5000)) continue;
+      if (!pedidoMs || !msgMs || msgMs < Math.floor(pedidoMs / 1000) * 1000) continue;
 
       const col = apiMensajesConfirmacionCollection();
       if (!col) return false;
       const now = new Date();
-      await col.updateOne(
-        { _id: doc._id || apiMensajesConfirmacionId(to) },
+      const accepted = await col.updateOne(
+        { _id: doc._id || apiMensajesConfirmacionId(to), estado: 'pendiente', pedidoAt: doc.pedidoAt, exclusionPermanente: { $ne: true } },
         {
           $set: {
             ...buildSetAceptadoConfirmacionApiMensajes(now, to, body),
            aceptadoPor: m?.fromMe ? 'whatsapp_web_from_me' : 'cliente',
             aceptadoSource: 'chat_history'
-          },
-          $setOnInsert: { createdAt: now }
-        },
-        { upsert: true }
+          }
+        }
       );
+      if (accepted?.matchedCount !== 1) return false;
 
       const log = '[API_MENSAJES_CONFIRMACION] OK detectado en chat de ' + to +
         ' texto=' + body +
@@ -9063,6 +9099,7 @@ async function estadoConfirmacionApiMensajes(nroTel, descripcion = '', prioridad
       }
       return safeSend(to + '@c.us', texto);
     });
+    const pedidoEnviadoAt = new Date();
     await recordApiMensajesBillingWindow(to, {
       sentMessage: sentConfirmacion,
       messageType: 'confirmation',
@@ -9079,7 +9116,8 @@ async function estadoConfirmacionApiMensajes(nroTel, descripcion = '', prioridad
           numeroFrom: getApiMensajesNroTelFrom(),
           nroTel: to,
           estado: 'pendiente',
-          pedidoAt: now,
+          pedidoAt: pedidoEnviadoAt,
+          pedidoEnviadoAt,
           pedidoTexto: texto,
           solicitudDayKey: arDatePartsForStats(now).dayKey,
           esContactoPropio: señales.esContactoPropio,
@@ -9143,41 +9181,25 @@ async function registrarRespuestaConfirmacionApiMensajes(message) {
     const now = new Date();
     const respuesta = bodyRaw;
     let matched = 0;
-    let acceptedPhone = phoneCandidates[0] || '';
+    const acceptedPhone = phoneCandidates[0] || '';
 
     const query = queryConfirmacionApiMensajesByPhones(phoneCandidates);
     if (query) {
+      const pending = { estado: 'pendiente', exclusionPermanente: { $ne: true }, pendientes: { $exists: true } };
+      if (message.__baileysRaw) {
+        const seconds = Number(message.__baileysRaw.messageTimestamp);
+        if (!Number.isFinite(seconds) || seconds <= 0 || seconds > Math.ceil(Date.now() / 1000)) return false;
+        pending.pedidoAt = { $lt: new Date((seconds + 1) * 1000) };
+      }
       const setData = buildSetAceptadoConfirmacionApiMensajes(now, acceptedPhone, respuesta);
       const upd = await col.updateMany(
-        { $and: [query, { estado: 'pendiente' }, { pendientes: { $exists: true } }] },
+        { $and: [query, pending] },
         {
           $set: setData,
           $setOnInsert: { createdAt: now }
         }
       );
       matched = Number(upd?.matchedCount || upd?.modifiedCount || 0);
-    }
-
-    // Si por LID no se pudo resolver el teléfono pero hay una única confirmación pendiente
-    // para este tenant/número, asociamos ese OK a esa pendiente. Evita que quede esperando
-    // cuando WhatsApp Web entrega @lid y no hay mapeo manual todavía.
-    if (!matched) {
-      const pending = await col.find({
-        tenantId: apiMensajesConfirmacionTenantId(),
-        numeroFrom: apiMensajesConfirmacionNumeroFrom(),
-        estado: 'pendiente'
-      }).sort({ pedidoAt: -1 }).limit(2).toArray();
-
-      if (pending.length === 1) {
-        acceptedPhone = onlyDigits(pending[0].nroTel || '');
-        await col.updateOne(
-          { _id: pending[0]._id },
-          {
-            $set: buildSetAceptadoConfirmacionApiMensajes(now, acceptedPhone, respuesta)
-          }
-        );
-        matched = 1;
-      }
     }
 
     if (!matched) {

@@ -13,6 +13,7 @@ let sent = 0;
 let completed = false;
 const logs = [];
 const col = {
+  async findOne() { return null; },
   async updateOne(query, update) {
     if (query['pendientes.551_707.envioClaimedAt']) {
       if (claimed || completed) return { matchedCount: 0 };
@@ -24,6 +25,16 @@ const col = {
   }
 };
 const context = {
+  getConsultaMensajesScheduleStatus: async () => ({ allowed: true }),
+  estadoLimiteDiarioApiMensajes: async () => ({ permitido: true }),
+  huellaDocumentoPendienteApiMensajes: () => 'test-fingerprint',
+  envioDocumentoPorHuellaApiMensajes: async () => null,
+  marcarDocumentoPorHuellaApiMensajes: async () => true,
+  phoneValidationIdentity: phone => ({ nroTel: phone }),
+  client: { isRegisteredUser: async () => true },
+  tenantConfig: {},
+  browserTransportRecovery: require('../browser_transport_recovery'),
+  require: require('node:module').createRequire(path.join(__dirname, '..', 'app_asisto_ws.js')),
   apiMensajesConfirmacionCollection: () => col,
   pendientesConfirmacionApiMensajesArray: (doc) => [doc.pendientes['551_707']],
   buildUrlConfirmaApiMensajes: () => 'unused',
