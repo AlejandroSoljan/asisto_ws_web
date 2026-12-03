@@ -2,9 +2,10 @@
 
 // A recipient may request specific files via support. The action itself is
 // insufficient: a separately recorded authorization must name the exact files.
-function selectBatch(doc, actionId, phone, now = Date.now()) {
+function selectBatch(doc, actionId, phone, now = Date.now(), source = 'solicitud_directa_destinatario') {
   const grant = doc?.autorizacionDocumentos;
-  if (!grant || !actionId || grant.actionId !== actionId || grant.source !== 'solicitud_directa_destinatario' ||
+  if (!grant || !actionId || grant.actionId !== actionId || grant.source !== source ||
+      !['solicitud_directa_destinatario', 'orden_explicita_operador'].includes(source) ||
       doc.nroTel !== phone || doc.estado !== 'pendiente' || doc.exclusionPermanente ||
       !(new Date(grant.expiresAt).getTime() > now) ||
       new Date(grant.pedidoAt).getTime() !== new Date(doc.pedidoAt).getTime()) return {};
@@ -21,16 +22,23 @@ function selectBatch(doc, actionId, phone, now = Date.now()) {
   return selected;
 }
 
+function hasWithdrawal(messages, phone, since, isOptOut) {
+  const jid = phone + '@c.us';
+  return messages.some(m => !m.fromMe && m.from === jid && isOptOut(m.body) &&
+    Number(m.__baileysRaw?.messageTimestamp ?? m.timestamp) * 1000 >= Math.floor(+new Date(since) / 1000) * 1000);
+}
+
 function claimFilter(doc, key, item, digest) {
   const grant = doc.autorizacionDocumentos;
   if (!digest || grant.items[key]?.digest !== digest) return null;
   const path = 'pendientes.' + key + '.';
   return { estado: 'pendiente', nroTel: doc.nroTel, pedidoAt: doc.pedidoAt,
     'autorizacionDocumentos.actionId': grant.actionId, 'autorizacionDocumentos.expiresAt': { $gt: new Date() },
+    'autorizacionDocumentos.source': grant.source,
     ['autorizacionDocumentos.items.' + key + '.digest']: digest,
     [path + 'guardadoAt']: item.guardadoAt, [path + 'id_msj_dest']: item.id_msj_dest,
     [path + 'id_msj_renglon']: item.id_msj_renglon, [path + 'nroTel']: doc.nroTel,
     [path + 'content_nombre']: item.content_nombre, [path + 'msj']: item.msj };
 }
 
-module.exports = { selectBatch, claimFilter };
+module.exports = { selectBatch, claimFilter, hasWithdrawal };

@@ -57,4 +57,18 @@ function historyAnchor(phone, since, incoming, outgoing, now = Date.now()) {
   return candidates.sort((a, b) => b.timestampMs - a.timestampMs)[0] || null;
 }
 
-module.exports = { readCandidates, historyAnchor };
+function createHistoryRequester() {
+  const recent = new Map();
+  let next = 0;
+  return async function request(phone, since, fetchHistory, now = Date.now()) {
+    if (now < next) return;
+    for (const [key, until] of recent) if (until <= now) recent.delete(key);
+    const key = phone + ':' + since;
+    if (recent.has(key)) return;
+    next = now + 5 * 60000;
+    recent.set(key, now + 24 * 3600000);
+    await fetchHistory();
+  };
+}
+
+module.exports = { readCandidates, historyAnchor, createHistoryRequester };

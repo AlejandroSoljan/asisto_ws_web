@@ -15,7 +15,8 @@ const start = source.indexOf('function baileysOnlyDigits(');
 const end = source.indexOf('\n}', source.indexOf('class BaileysCompatClient')) + 2;
 assert.ok(start > 0 && end > start);
 const Client = vm.runInNewContext(source.slice(start, end) + '\nBaileysCompatClient', {
-  EventEmitter, console, logIncomingConversationForAnalysis: async () => {}
+  EventEmitter, console, require: require('node:module').createRequire(path.join(__dirname, '..', 'app_asisto_ws.js')),
+  logIncomingConversationForAnalysis: async () => {}
 });
 const phone = '5491100000001';
 const jid = phone + '@s.whatsapp.net';

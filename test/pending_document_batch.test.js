@@ -20,6 +20,27 @@ test('selecciona sólo el adjunto solicitado y exige la huella para reservarlo',
   assert.equal(claimFilter(doc, key, item, 'b'.repeat(64)), null);
   assert.equal(claimFilter(doc, key, item, digest)['pendientes.111_12.nroTel'], phone);
 });
+test('la orden del operador queda separada de una solicitud del destinatario', () => {
+  const operator = { ...doc, autorizacionDocumentos: { ...grant, source: 'orden_explicita_operador' } };
+  assert.deepEqual(selectBatch(operator, 'order', phone, 2000), {});
+  assert.deepEqual(selectBatch(operator, 'order', phone, 2000, 'orden_explicita_operador'), { [key]: item });
+  assert.deepEqual(selectBatch(doc, 'order', phone, 2000, 'orden_explicita_operador'), {});
+  const withdrawal = { fromMe: false, from: phone + '@c.us', timestamp: 5, body: 'BAJA' };
+  const check = m => require('../pending_document_batch').hasWithdrawal([m], phone, pedidoAt, body => body === 'BAJA');
+  assert.equal(check(withdrawal), true);
+  assert.equal(check({ ...withdrawal, fromMe: true }), false);
+  assert.equal(check({ ...withdrawal, timestamp: 0 }), false);
+});
+test('la consulta al teléfono tiene límites por agente y por solicitud incluso en paralelo', async () => {
+  const request = require('../baileys_confirmation_repair').createHistoryRequester();
+  let called = 0;
+  const fetch = async () => { called++; };
+  await Promise.all([request('a', 1, fetch, 1000), request('b', 1, fetch, 1000)]);
+  await request('a', 1, fetch, 301000);
+  assert.equal(called, 1);
+  await request('b', 1, fetch, 301001);
+  assert.equal(called, 2);
+});
 test('rechaza bajas, vencimiento, cambios, nuevas solicitudes y reservas', () => {
   for (const change of [{ exclusionPermanente: true }, { estado: 'cancelado' }, { pedidoAt: new Date(2000) },
     { nroTel: '5491100000002' }, { autorizacionDocumentos: null }]) {

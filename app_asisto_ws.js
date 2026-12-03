@@ -1,6 +1,6 @@
 /*script:app_asisto*/
-/*version: 4.05.51 03/12/2026   */
-const ASISTO_SCRIPT_VERSION = '4.05.51';
+/*version: 4.05.52 03/12/2026   */
+const ASISTO_SCRIPT_VERSION = '4.05.52';
 try {
   console.log(`[BOOT] app_asisto version=${ASISTO_SCRIPT_VERSION} file=${__filename} pid=${process.pid}`);
 } catch {}
@@ -433,6 +433,7 @@ class BaileysCompatClient extends EventEmitter {
     this._lidToPn = new Map();
     this._pnToLid = new Map();
     this._confirmationCopyRequests = new Map();
+    this._confirmationHistory = require('./baileys_confirmation_repair').createHistoryRequester();
 
     // Cache sólo para compatibilidad reciente (confirmaciones, ACK y fetchMessages).
     // Antes estos Maps podían crecer durante toda la vida del proceso.
@@ -1021,6 +1022,18 @@ class BaileysCompatClient extends EventEmitter {
     const at = Number(raw.messageTimestamp) * 1000;
     if (!pending || !Number.isFinite(at) || at <= pending.since || at > Date.now()) return;
     await this.requestConfirmationCopy(raw.key, peer, pending.since);
+    await this.requestPendingHistory(match[1], pending.since, raw);
+  }
+
+  async requestPendingHistory(phone, since, raw) {
+    const socket = this._socket;
+    if (!socket?.fetchMessageHistory || this._state !== 'CONNECTED') return;
+    const timestampMs = Number(raw?.messageTimestamp) * 1000;
+    const key = raw?.key;
+    if (!key?.id || typeof key.fromMe !== 'boolean' || timestampMs <= since || timestampMs > Date.now() ||
+        !Number.isFinite(timestampMs) || await this._resolvePnForLid(this._messageRemoteJid(raw)) !== phone + '@s.whatsapp.net') return;
+    await this._confirmationHistory(phone, since, () => socket.fetchMessageHistory(30,
+      { remoteJid: key.remoteJid, id: key.id, fromMe: key.fromMe }, timestampMs));
   }
 
   async requestConfirmationCopy(key, peer, since) {
@@ -7111,7 +7124,7 @@ async function handleActionDoc(doc) {
       return 'message_sent';
     }
 
-    if (action === 'process_recipient_requested_documents') {
+    if (['process_recipient_requested_documents', 'process_operator_requested_documents'].includes(action)) {
       const phone = String(doc.payload?.phone || '');
       if (!/^\d{10,15}$/.test(phone) || !isOwner || !doc.lockId || doc.lockId !== lockId ||
           getClientInfoUser() !== apiMensajesConfirmacionNumeroFrom() || await client.getState() !== 'CONNECTED' ||
@@ -7121,9 +7134,15 @@ async function handleActionDoc(doc) {
         tenantId: apiMensajesConfirmacionTenantId(), numeroFrom: getClientInfoUser(), nroTel: phone,
         estado: 'pendiente', exclusionPermanente: { $ne: true }, 'autorizacionDocumentos.actionId': String(doc._id) },
       { projection: { ...require('./pending_document_reads').projection, autorizacionDocumentos: 1 } });
-      const selected = require('./pending_document_batch').selectBatch(current, String(doc._id), phone);
+      const batch = require('./pending_document_batch');
+      const source = action === 'process_operator_requested_documents' ? 'orden_explicita_operador' : 'solicitud_directa_destinatario';
+      const selected = batch.selectBatch(current, String(doc._id), phone, Date.now(), source);
       if (!Object.keys(selected).length) return 'no_matching_requested_documents';
-      return await procesarPendientesDocConfirmacionApiMensajes({ ...current, pendientes: selected }, 'E', 'solicitud_directa_destinatario', true);
+      const chat = await client.getChatById(phone + '@c.us');
+      const history = await chat.fetchMessages({ limit: 30 });
+      if (batch.hasWithdrawal(history, phone, current.pedidoAt,
+          body => respuestaCancelaApiMensajes(body) || respuestaBajaApiMensajes(body))) return 'withdrawal_in_chat';
+      return await procesarPendientesDocConfirmacionApiMensajes({ ...current, pendientes: selected }, 'E', source, true);
     }
     if (['process_pending_api_messages', 'recover_pending_api_messages'].includes(action)) {
       EscribirLog('Accion RECUPERAR PENDIENTES API recibida: ' + reason, 'event');

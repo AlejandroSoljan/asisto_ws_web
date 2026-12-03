@@ -48,7 +48,17 @@ function createRecovery() {
         if (!/^\d+$/.test(doc.nroTel) || !valid(doc)) continue;
         const jid = doc.nroTel + '@c.us';
         const chat = await client.getChatById(jid);
-        const reply = findReply(doc, await chat.fetchMessages({ limit: 30 }), isOk, isOptOut);
+        const messages = await chat.fetchMessages({ limit: 30 });
+        const reply = findReply(doc, messages, isOk, isOptOut);
+        if (!reply && doc.pedidoEnviadoAt && typeof client.requestPendingHistory === 'function') {
+          const since = +new Date(doc.pedidoEnviadoAt);
+          const later = messages.find(m => m.fromMe === true && m.to === jid && m.id?.remote === jid &&
+            Number(m.__baileysRaw?.messageTimestamp) * 1000 > since + 2000);
+          if (later && (await allowed(jid)).allowed) {
+            try { await client.requestPendingHistory(doc.nroTel, since, later.__baileysRaw); }
+            catch { /* The ordinary recovery pass continues with other chats. */ }
+          }
+        }
         if (!reply || !(await allowed(jid)).allowed || !valid(doc)) continue;
         // A live OK, a concurrent opt-out, or a newer request wins the race.
         const result = await collection.updateOne({ ...pending, _id: doc._id, pedidoAt: doc.pedidoAt }, {
