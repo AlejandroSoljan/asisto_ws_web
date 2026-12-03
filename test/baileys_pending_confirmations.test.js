@@ -6,13 +6,17 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
+const os = require('node:os');
+const { readCandidates } = require('../baileys_confirmation_repair');
 const { findReply, createRecovery } = require('../baileys_pending_confirmations');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'app_asisto_ws.js'), 'utf8').replace(/\r\n/g, '\n');
 const start = source.indexOf('function baileysOnlyDigits(');
 const end = source.indexOf('\n}', source.indexOf('class BaileysCompatClient')) + 2;
 assert.ok(start > 0 && end > start);
-const Client = vm.runInNewContext(source.slice(start, end) + '\nBaileysCompatClient', { EventEmitter, console });
+const Client = vm.runInNewContext(source.slice(start, end) + '\nBaileysCompatClient', {
+  EventEmitter, console, logIncomingConversationForAnalysis: async () => {}
+});
 const phone = '5491100000001';
 const jid = phone + '@s.whatsapp.net';
 const at = Math.floor(Date.now() / 1000) - 200;
@@ -29,6 +33,62 @@ function adapter() {
   client._wireSocket({ ev });
   return { ev, client };
 }
+
+test('el registro sólo aporta claves del chat y del período de la solicitud', async t => {
+  const file = path.join(os.tmpdir(), 'asisto-' + require('node:crypto').randomUUID() + '.log');
+  t.after(() => fs.unlinkSync(file));
+  const stamp = '[2026-12-03T10:21:00] ';
+  const since = Date.parse('2026-12-03T10:00:00-03:00');
+  const when = since / 1000 + 1200;
+  const own = '5491100000002';
+  const stub = (peer, id, time) => stamp + '[BAILEYS] mensaje entrante pendiente de descifrar chat=' + peer + ' id=' + id + ' timestamp=' + time;
+  const live = (sender, receiver, id) => stamp + '[INCOMING_RAW] source=message from=' + sender + ' to=' + receiver + '@c.us type=chat id=false_' + sender + '_' + id;
+  fs.writeFileSync(file, [stub(jid, 'oldkey', since / 1000 - 1), stub('8888@lid', 'foreign', when),
+    live(phone + '@c.us', '3333', 'otheraccount'), live(phone + '@c.us', own, 'found123'),
+    stub('7777@lid', 'stub123', when), stub('7777@lid', 'stub123', when)].join('\n'));
+  const keys = await readCandidates(file, since, phone, own, async lid => lid === '7777@lid' ? jid : lid, since + 3600000);
+  assert.deepEqual(keys.map(k => [k.id, k.remoteJid, k.fromMe]), [['stub123', '7777@lid', false], ['found123', jid, false]]);
+});
+
+test('recupera el alias verificado en el almacén persistente después del reinicio', async () => {
+  const { client, ev } = adapter();
+  const lid = '77777@lid';
+  ev.emit('messages.upsert', { type: 'append', messages: [raw('persisted', 'OK', at + 90, lid)] });
+  client._authKeys = { get: async () => ({ [phone]: '77777' }) };
+  client._socket = { signalRepository: { lidMapping: { getPNForLID: async () => jid } } };
+  const msgs = await history(client);
+  assert.equal(msgs.length, 1);
+  assert.equal(findReply({ ...doc, pedidoEnviadoAt: doc.pedidoAt }, msgs, isOk, isOptOut).id, 'persisted');
+  client._pnToLid.clear();
+  client._lidToPn.clear();
+  client._socket.signalRepository.lidMapping.getPNForLID = async () => '49999999999@s.whatsapp.net';
+  assert.equal((await history(client)).length, 0);
+});
+
+test('la copia procede del teléfono, se pide una vez y no reproduce el historial en el bot', async () => {
+  const { client, ev } = adapter();
+  let calls = 0;
+  client._socket = { requestPlaceholderResend: async (...args) => {
+    calls++;
+    assert.equal(args.length, 1);
+    assert.deepEqual({ ...args[0] }, { remoteJid: jid, fromMe: false, id: 'original' });
+    return 'req';
+  } };
+  let live = 0;
+  client.on('message', () => live++);
+  const key = raw('original', '', at + 10).key;
+  assert.equal(await client.requestConfirmationCopy(key, jid, at * 1000), true);
+  assert.equal(await client.requestConfirmationCopy(key, jid, at * 1000), false);
+  for (const m of [raw('original', 'OK', at - 10), raw('original', 'OK', at + 10, '777777@s.whatsapp.net'), raw('original', 'OK', at + 10, jid, true)]) {
+    ev.emit('messages.upsert', { type: 'notify', requestId: 'req', messages: [m] });
+  }
+  assert.equal((await history(client)).length, 0);
+  ev.emit('messages.upsert', { type: 'notify', requestId: 'req', messages: [raw('original', 'OK', at + 10)] });
+  const msgs = await history(client);
+  assert.equal(live, 0);
+  assert.equal(calls, 1);
+  assert.equal(findReply({ ...doc, pedidoEnviadoAt: doc.pedidoAt }, msgs, isOk, isOptOut).id, 'original');
+});
 async function history(client) {
   return (await client.getChatById(phone + '@c.us')).fetchMessages({ limit: 30 });
 }

@@ -1,6 +1,6 @@
 /*script:app_asisto*/
-/*version: 4.05.49 01/12/2026   */
-const ASISTO_SCRIPT_VERSION = '4.05.49';
+/*version: 4.05.50 03/12/2026   */
+const ASISTO_SCRIPT_VERSION = '4.05.50';
 try {
   console.log(`[BOOT] app_asisto version=${ASISTO_SCRIPT_VERSION} file=${__filename} pid=${process.pid}`);
 } catch {}
@@ -432,6 +432,7 @@ class BaileysCompatClient extends EventEmitter {
     this._contacts = new Map();
     this._lidToPn = new Map();
     this._pnToLid = new Map();
+    this._confirmationCopyRequests = new Map();
 
     // Cache sólo para compatibilidad reciente (confirmaciones, ACK y fetchMessages).
     // Antes estos Maps podían crecer durante toda la vida del proceso.
@@ -489,6 +490,7 @@ class BaileysCompatClient extends EventEmitter {
     const authKeys = (typeof b.makeCacheableSignalKeyStore === 'function')
       ? b.makeCacheableSignalKeyStore(state.keys, BAILEYS_SILENT_LOGGER)
       : state.keys;
+    this._authKeys = authKeys;
 
     const versionOptions = await require('./baileys_socket_version').getSocketVersion(b);
     const socket = makeWASocket({
@@ -600,11 +602,26 @@ class BaileysCompatClient extends EventEmitter {
             if (/@(?:s\.whatsapp\.net|lid)$/i.test(peer)) {
               EscribirLog('[BAILEYS] mensaje entrante pendiente de descifrar chat=' + peer +
                 ' id=' + raw.key.id + ' timestamp=' + String(raw.messageTimestamp || ''), 'event');
+              this._recoverConfirmationStub(raw).catch(() => {});
             }
             continue;
           }
           if (!raw?.key?.id || !raw?.message) continue;
+          let peer = this._messageRemoteJid(raw);
+          if (peer.endsWith('@lid') && this._socket?.signalRepository?.lidMapping) {
+            peer = await this._resolvePnForLid(peer);
+          }
+          const requested = event.requestId && this._confirmationCopyRequests.get(raw.key.id);
+          const originalAt = Number(raw.messageTimestamp) * 1000;
+          if (requested && (raw.key.fromMe !== false || peer !== requested.peer ||
+              !Number.isFinite(originalAt) || originalAt <= requested.since || originalAt > Date.now())) continue;
           const wrapped = this._cacheAndWrap(raw);
+          // An explicit repair only supplies authenticated history to the
+          // confirmation worker. Never replay an old message through the bot.
+          if (requested) {
+            await logIncomingConversationForAnalysis(wrapped, 'baileys_primary_history');
+            continue;
+          }
           // append suele ser historial/sync; no debe disparar el bot.
           if (event.type !== 'notify') continue;
           this.emit('message_create', wrapped);
@@ -687,7 +704,9 @@ class BaileysCompatClient extends EventEmitter {
       .map(baileysToJid)
       .filter(Boolean);
     for (const id of ids) this._contacts.set(id, { ...(this._contacts.get(id) || {}), ...contact });
-    if (contact.lid && contact.phoneNumber) this._rememberLidMapping({ lid: contact.lid, pn: contact.phoneNumber });
+    const lid = ids.find(id => id.endsWith('@lid'));
+    const pn = ids.find(id => id.endsWith('@s.whatsapp.net'));
+    if (lid && pn) this._rememberLidMapping({ lid, pn });
   }
 
   _messageRemoteJid(raw) {
@@ -697,6 +716,8 @@ class BaileysCompatClient extends EventEmitter {
     if (/@lid$/i.test(remote) && /@s\.whatsapp\.net$/i.test(alt)) {
       this._rememberLidMapping({ lid: remote, pn: alt });
       remote = alt;
+    } else if (/@s\.whatsapp\.net$/i.test(remote) && /@lid$/i.test(alt)) {
+      this._rememberLidMapping({ lid: alt, pn: remote });
     } else if (/@lid$/i.test(remote) && this._lidToPn.get(remote)) {
       remote = this._lidToPn.get(remote);
     }
@@ -991,6 +1012,30 @@ class BaileysCompatClient extends EventEmitter {
     };
   }
 
+  async _recoverConfirmationStub(raw) {
+    if (api_mensajes_confirmacion_habilitada !== true || this._state !== 'CONNECTED') return;
+    const peer = await this._resolvePnForLid(this._messageRemoteJid(raw));
+    const match = /^(\d{10,15})@s\.whatsapp\.net$/.exec(peer);
+    if (!match) return;
+    const pending = await pendingBaileysConfirmation(match[1]);
+    const at = Number(raw.messageTimestamp) * 1000;
+    if (!pending || !Number.isFinite(at) || at <= pending.since || at > Date.now()) return;
+    await this.requestConfirmationCopy(raw.key, peer, pending.since);
+  }
+
+  async requestConfirmationCopy(key, peer, since) {
+    if (!this._socket?.requestPlaceholderResend || !key.id || key.fromMe !== false) return false;
+    const now = Date.now();
+    for (const [id, item] of this._confirmationCopyRequests) {
+      if (now - item.at > 3600000) this._confirmationCopyRequests.delete(id);
+    }
+    if (this._confirmationCopyRequests.has(key.id) || this._confirmationCopyRequests.size >= 60) return false;
+    this._confirmationCopyRequests.set(key.id, { at: now, peer, since });
+    // Omit msgData so the phone supplies the actual identity and timestamp.
+    const requestId = await this._socket.requestPlaceholderResend({ remoteJid: key.remoteJid, fromMe: false, id: key.id });
+    return !!requestId && requestId !== 'RESOLVED';
+  }
+
   async getChatById(id) {
     const jid = baileysToJid(id);
     const self = this;
@@ -998,6 +1043,14 @@ class BaileysCompatClient extends EventEmitter {
       _data: { id: jid },
       async fetchMessages(options = {}) {
         const limit = Math.max(1, Number(options.limit || 50) || 50);
+        if (!self._pnToLid.has(jid) && /^\d+@s\.whatsapp\.net$/.test(jid) && self._authKeys &&
+            [...self._messagesByChat.keys()].some(k => k.endsWith('@lid'))) {
+          const number = jid.split('@')[0];
+          try {
+            const mapping = await self._authKeys.get('lid-mapping', [number]);
+            if (/^\d+$/.test(mapping?.[number] || '')) await self._resolvePnForLid(mapping[number] + '@lid');
+          } catch { /* The directly identified messages are still available. */ }
+        }
         const list = self._messagesByChat.get(jid) || [];
         const alias = self._pnToLid.get(jid);
         const byId = new Map();
@@ -6800,6 +6853,24 @@ async function handleActionDoc(doc) {
   const isPanelRestartButton = reasonLower.includes('phone_web_restart') || reasonLower.includes('panel_restart');
 
   try {
+    if (action === 'recover_baileys_confirmation') {
+      const phone = String(doc?.payload?.phone || '');
+      if (!/^\d{10,15}$/.test(phone) || client?.__transport !== 'baileys') return 'invalid_confirmation_request';
+      if (getClientInfoUser() !== apiMensajesConfirmacionNumeroFrom()) return 'sender_account_mismatch';
+      const pending = await pendingBaileysConfirmation(phone);
+      if (!pending || new Date(doc.payload.sentAt).getTime() !== pending.since) return 'request_changed';
+      const keys = await require('./baileys_confirmation_repair').readCandidates(
+        logFilePath_event, pending.since, phone, getClientInfoUser(), jid => client._resolvePnForLid(jid));
+      const history = await (await client.getChatById(phone + '@c.us')).fetchMessages({ limit: 30 });
+      let requested = 0;
+      for (const key of keys) {
+        if (history.some(m => m.id?.id === key.id && m.fromMe === false && m.body)) continue;
+        if (await client.requestConfirmationCopy(key, phone + '@s.whatsapp.net', pending.since)) requested++;
+      }
+      return JSON.stringify({ status: 'confirmation_history_checked', cached: history.length,
+        cachedInbound: history.filter(m => !m.fromMe && Number(m.__baileysRaw?.messageTimestamp) * 1000 > pending.since).length,
+        recordedInboundKeys: keys.length, requestedFromPhone: requested });
+    }
     if (action === 'inspect_es_mensajes_pending') {
       if (tenantId !== 'SDG') return { status: 'unavailable_for_tenant' };
       const odbcRuntime = getOdbcModule();
@@ -8415,6 +8486,20 @@ async function recuperarDiferidosApiMensajes() {
 }
 
 const recuperarConfirmacionesBaileys = require('./baileys_pending_confirmations').createRecovery();
+
+async function pendingBaileysConfirmation(phone) {
+  if (api_mensajes_confirmacion_habilitada !== true || !isOwner || lastPolicyBlocked ||
+      localWsPanelState === 'paused' || getClientInfoUser() !== apiMensajesConfirmacionNumeroFrom()) return null;
+  const col = apiMensajesConfirmacionCollection();
+  if (!col) return null;
+  const pending = await col.findOne({ _id: apiMensajesConfirmacionId(phone), tenantId: apiMensajesConfirmacionTenantId(),
+    numeroFrom: apiMensajesConfirmacionNumeroFrom(), nroTel: phone, estado: 'pendiente',
+    exclusionPermanente: { $ne: true }, pendientes: { $exists: true, $ne: {} } },
+  { projection: { estado: 1, pedidoAt: 1, pedidoEnviadoAt: 1 } });
+  if (!pending || !apiMensajesConfirmacionSolicitudVigente(pending)) return null;
+  const since = new Date(pending.pedidoEnviadoAt || 0).getTime();
+  return since > 0 && since <= Date.now() ? { since } : null;
+}
 
 async function recuperarLotePersistidoApiMensajes() {
   try {
