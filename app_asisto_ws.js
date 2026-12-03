@@ -1,6 +1,6 @@
 /*script:app_asisto*/
-/*version: 4.05.50 03/12/2026   */
-const ASISTO_SCRIPT_VERSION = '4.05.50';
+/*version: 4.05.51 03/12/2026   */
+const ASISTO_SCRIPT_VERSION = '4.05.51';
 try {
   console.log(`[BOOT] app_asisto version=${ASISTO_SCRIPT_VERSION} file=${__filename} pid=${process.pid}`);
 } catch {}
@@ -6114,7 +6114,7 @@ async function waitForSendHours() {
   return require('./send_hours').waitUntilAllowed(getConsultaMensajesScheduleStatus, sleep, logConsultaMensajesScheduleStatus);
 }
 
-async function safeSend(to, content, opts) {
+async function safeSend(to, content, opts, beforeDispatch) {
   if (isWwebJsEngine()) await require('./wweb_chat_resolution').install(client);
   for (let attempt = 1; attempt <= 3; attempt++) {
     let dispatchStarted = false;
@@ -6132,6 +6132,7 @@ async function safeSend(to, content, opts) {
       if (browserRecoveryScheduled || restartInFlight || clearAuthInFlight) throw Error('browser recovery in progress');
       await waitForSendHours();
       if (browserRecoveryScheduled || restartInFlight || clearAuthInFlight || await isWwebMessagesBlockedSafe()) throw Error('send blocked after schedule wait');
+      if (beforeDispatch) await beforeDispatch();
       dispatchStarted = true;
       const sending = client.sendMessage(to, content, sendOpts).then(sent => {
         automaticSendIds.set(getOutgoingStatMessageId(sent), Date.now());
@@ -6853,7 +6854,7 @@ async function handleActionDoc(doc) {
   const isPanelRestartButton = reasonLower.includes('phone_web_restart') || reasonLower.includes('panel_restart');
 
   try {
-    if (action === 'recover_baileys_confirmation') {
+    if (action === 'recover_baileys_confirmation' || action === 'recover_baileys_chat_history') {
       const phone = String(doc?.payload?.phone || '');
       if (!/^\d{10,15}$/.test(phone) || client?.__transport !== 'baileys') return 'invalid_confirmation_request';
       if (getClientInfoUser() !== apiMensajesConfirmacionNumeroFrom()) return 'sender_account_mismatch';
@@ -6862,6 +6863,19 @@ async function handleActionDoc(doc) {
       const keys = await require('./baileys_confirmation_repair').readCandidates(
         logFilePath_event, pending.since, phone, getClientInfoUser(), jid => client._resolvePnForLid(jid));
       const history = await (await client.getChatById(phone + '@c.us')).fetchMessages({ limit: 30 });
+      if (action === 'recover_baileys_chat_history') {
+        const log = getDataCollection('wa_wweb_message_log');
+        const outgoing = await log.findOne({ tenantId: apiMensajesConfirmacionTenantId(),
+          numero: getClientInfoUser(), contact: phone, direction: 'out', at: { $gt: new Date(pending.since + 2000) } },
+        { sort: { at: -1 }, projection: { at: 1, messageId: 1, contact: 1, direction: 1 } });
+        const anchor = require('./baileys_confirmation_repair').historyAnchor(phone, pending.since, keys, outgoing);
+        if (!anchor) return 'no_later_history_anchor';
+        const socket = client._socket;
+        if (!socket?.fetchMessageHistory || await client.getState() !== 'CONNECTED') return 'socket_unavailable';
+        const { remoteJid, id, fromMe, timestampMs } = anchor;
+        const receipt = await socket.fetchMessageHistory(30, { remoteJid, id, fromMe }, timestampMs);
+        return receipt ? 'history_requested_from_primary' : 'history_request_unconfirmed';
+      }
       let requested = 0;
       for (const key of keys) {
         if (history.some(m => m.id?.id === key.id && m.fromMe === false && m.body)) continue;
@@ -7097,6 +7111,20 @@ async function handleActionDoc(doc) {
       return 'message_sent';
     }
 
+    if (action === 'process_recipient_requested_documents') {
+      const phone = String(doc.payload?.phone || '');
+      if (!/^\d{10,15}$/.test(phone) || !isOwner || !doc.lockId || doc.lockId !== lockId ||
+          getClientInfoUser() !== apiMensajesConfirmacionNumeroFrom() || await client.getState() !== 'CONNECTED' ||
+          await isWwebMessagesBlockedSafe() || !(await isIncomingClientAllowedLocal(phone + '@c.us')).allowed) return 'sender_or_policy_blocked';
+      const col = apiMensajesConfirmacionCollection();
+      const current = await col.findOne({ _id: apiMensajesConfirmacionId(phone),
+        tenantId: apiMensajesConfirmacionTenantId(), numeroFrom: getClientInfoUser(), nroTel: phone,
+        estado: 'pendiente', exclusionPermanente: { $ne: true }, 'autorizacionDocumentos.actionId': String(doc._id) },
+      { projection: { ...require('./pending_document_reads').projection, autorizacionDocumentos: 1 } });
+      const selected = require('./pending_document_batch').selectBatch(current, String(doc._id), phone);
+      if (!Object.keys(selected).length) return 'no_matching_requested_documents';
+      return await procesarPendientesDocConfirmacionApiMensajes({ ...current, pendientes: selected }, 'E', 'solicitud_directa_destinatario', true);
+    }
     if (['process_pending_api_messages', 'recover_pending_api_messages'].includes(action)) {
       EscribirLog('Accion RECUPERAR PENDIENTES API recibida: ' + reason, 'event');
       const recovery = await recuperarLotePersistidoApiMensajes();
@@ -7818,7 +7846,7 @@ async function marcarDocumentoPorHuellaApiMensajes(docId, huella, sentMessage, i
   }
 }
 
-async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo) {
+async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo, scopedBatch = false) {
   const col = apiMensajesConfirmacionCollection();
   if (!col || !doc) return { total: 0, ok: 0 };
   const pendientes = pendientesConfirmacionApiMensajesArray(doc);
@@ -7888,6 +7916,16 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
         let contenido = item.content;
         let sentApiMensaje = null;
         let huellaDocumento = item.contentHuella || (contenido ? huellaDocumentoPendienteApiMensajes(to, item) : '');
+        let batchFilter = null;
+        let verifyBatch;
+        if (scopedBatch) {
+          const stored = await require('./pending_document_reads').readAttachment(col, doc, pendingKey, item);
+          if (!stored) continue;
+          contenido = stored.content;
+          const digest = huellaDocumentoPendienteApiMensajes(to, stored);
+          batchFilter = require('./pending_document_batch').claimFilter(doc, pendingKey, item, digest);
+          if (!batchFilter || (huellaDocumento && digest !== huellaDocumento)) continue;
+        }
         let envioYaRegistrado = !!item.envioCompletadoAt ||
           await pendienteYaRegistradoComoEnviadoApiMensajes(to, idDest, idRenglon);
         // Legacy records need the original digest for cross-ID deduplication.
@@ -7930,6 +7968,7 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
         if (!envioYaRegistrado && !item.envioClaimedAt) {
           const validity = await require('./phone_validity_cache').validate({ collection: col, identity: phoneValidationIdentity(to), client, jid: nroTelFormat, config: tenantConfig });
           if (validity.state === 'invalid') {
+            if (scopedBatch) { detenidoPor = 'numero_invalido'; continue; }
             const marked = await actualizarEstadoUnidadApiMensajes(url_confirma_msg, 'I', null, { Id_msj_dest: idDest, Id_msj_renglon: idRenglon, __renglones: item.renglones });
             if (marked) await eliminarPendientePersistidoApiMensajes(to, idDest, idRenglon);
             continue;
@@ -7993,6 +8032,7 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
               _id: doc._id,
               exclusionPermanente: { $ne: true },
               ...(doc.estado === 'aceptado' ? { estado: 'aceptado' } : {}),
+              ...batchFilter,
               [`pendientes.${pendingKey}`]: { $exists: true },
               ...(item.contentDeferred && !Array.isArray(doc.pendientes) ? { [`pendientes.${pendingKey}.contentHuella`]: huellaDocumento } : {}),
               [`pendientes.${pendingKey}.envioCompletadoAt`]: { $exists: false },
@@ -8006,6 +8046,20 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
             } }
           );
           if (Number(claim?.matchedCount || 0) !== 1) continue;
+          if (scopedBatch) {
+            const claimed = { _id: doc._id, [`pendientes.${pendingKey}.envioClaimedAt`]: claimAt,
+              [`pendientes.${pendingKey}.envioCompletadoAt`]: { $exists: false } };
+            verifyBatch = async () => {
+              const current = await col.findOne({ ...claimed, ...batchFilter, exclusionPermanente: { $ne: true },
+                [`pendientes.${pendingKey}.contentHuella`]: huellaDocumento,
+                'autorizacionDocumentos.expiresAt': { $gt: new Date() } }, { projection: { _id: 1 } });
+              if (current && isOwner && getClientInfoUser() === apiMensajesConfirmacionNumeroFrom() &&
+                  (await getConsultaMensajesScheduleStatus()).allowed) return;
+              // This callback runs before the first transport call for this claim.
+              await col.updateOne(claimed, { $unset: { [`pendientes.${pendingKey}.envioClaimedAt`]: '' } });
+              throw Error('La autorización puntual cambió antes del envío');
+            };
+          }
           // Si otro camino ya registró el envío antes de esta reserva,
           // sólo queda informar E al API, sin volver a mandar WhatsApp.
           envioYaRegistrado = await pendienteYaRegistradoComoEnviadoApiMensajes(to, idDest, idRenglon);
@@ -8026,7 +8080,7 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
             caption: msj,
             linkPreview: false,
             sendMediaAsDocument: mimeType === 'application/pdf'
-          }), { idDest, idRenglon });
+          }, verifyBatch), { idDest, idRenglon });
           apiMensajesFallosConsecutivos = 0;
           await recordApiMensajesBillingWindow(to, {
             sentMessage: sentApiMensaje,

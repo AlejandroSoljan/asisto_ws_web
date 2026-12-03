@@ -37,9 +37,24 @@ async function readCandidates(path, since, peer, own, resolvePeer, now = Date.no
     }
     if (pn !== peer + '@s.whatsapp.net') continue;
     const id = stub ? stub[2] : raw[4];
-    if (!found.has(id)) found.set(id, { remoteJid: jid, id, fromMe: false });
+    if (!found.has(id)) found.set(id, { remoteJid: jid, id, fromMe: false, timestampMs: stub ? Number(stub[3]) * 1000 : null });
   }
   return [...found.values()];
 }
 
-module.exports = { readCandidates };
+// An on-demand history response contains messages *before* its anchor. A
+// confirmation prompt alone therefore cannot recover a later reply.
+function historyAnchor(phone, since, incoming, outgoing, now = Date.now()) {
+  const peer = phone + '@s.whatsapp.net';
+  const candidates = incoming.filter(k => !k.fromMe && k.timestampMs > since && k.timestampMs <= now);
+  const prefix = 'true_' + phone + '@c.us_';
+  const time = new Date(outgoing?.at || 0).getTime();
+  if (outgoing?.contact === phone && outgoing.direction === 'out' &&
+      String(outgoing.messageId).startsWith(prefix) && time > since && time <= now) {
+    const id = outgoing.messageId.slice(prefix.length);
+    if (/^[a-zA-Z0-9_-]{6,100}$/.test(id)) candidates.push({ id, remoteJid: peer, fromMe: true, timestampMs: time });
+  }
+  return candidates.sort((a, b) => b.timestampMs - a.timestampMs)[0] || null;
+}
+
+module.exports = { readCandidates, historyAnchor };
