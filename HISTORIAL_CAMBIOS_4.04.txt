@@ -1,4 +1,10 @@
 ASISTO - AGENTE DE WHATSAPP
+v4.05.54 - 09/12/2026. Dominios con confirmacion desactivada: recupera y
+             envia adjuntos que quedaron pendientes en la cola, sin limitarse
+             a marcar E en el API. Conserva contacto/historial, bajas, horarios,
+             prioridad, cupos, reserva idempotente y casos de envio incierto.
+             Aplicable a todos los clientes; impacto directo en TFG, AGC, RDV,
+             PEV y LVR2, con envio directo ya configurado.
 v4.05.53 - 08/12/2026. Reduce las lecturas de AWS en reposo para los agentes de API Mensajes. Una cola de Manager vacía aumenta gradualmente la espera hasta 30 s (respeta un intervalo configurado mayor). Revisa vencimientos cada 60 s y diferidos/aceptados cada 30 s mientras no haya entregas recuperadas. Un lote con trabajo restablece el intervalo normal. Las respuestas entrantes, bajas y acciones explícitas siguen sus manejadores inmediatos. Conserva los controles de cupo y circuito, proyecta los campos usados del historial diario y evita traer adjuntos al identificar una baja. Reemplaza el sondeo por vuelta de v4.05.52. Aplicación por instalación con versión reportada 4.05.53.
 v4.05.52 - 03/12/2026. Baileys recupera automáticamente un tramo de historial ante una respuesta cifrada o actividad posterior en un chat pendiente, con frecuencia limitada. La autorización manual del operador permite procesar un lote exacto de documentos y queda registrada por separado de la respuesta del destinatario.
 v4.05.51 - 03/12/2026. TecnoFrig: recuperación puntual del historial de una solicitud pendiente desde el teléfono principal usando un mensaje real posterior del mismo chat. Si el destinatario pide sus archivos por soporte, se puede registrar una autorización acotada a esos adjuntos, con vencimiento, verificación de huella y auditoría. Ambos caminos conservan las bajas, horarios, cupos y reservas.

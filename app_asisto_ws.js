@@ -1,6 +1,6 @@
 /*script:app_asisto*/
-/*version: 4.05.52 03/12/2026   */
-const ASISTO_SCRIPT_VERSION = '4.05.53';
+/*version: 4.05.54 09/12/2026   */
+const ASISTO_SCRIPT_VERSION = '4.05.54';
 try {
   console.log(`[BOOT] app_asisto version=${ASISTO_SCRIPT_VERSION} file=${__filename} pid=${process.pid}`);
 } catch {}
@@ -8601,11 +8601,20 @@ async function recuperarLotePersistidoApiMensajes() {
       }
     }
     // El backend remoto limita el tamaño de cada lectura. Consultar por estado
-    // garantiza que los aceptados y los contactos nuevos no queden desplazados
-    // por decenas de confirmaciones pendientes antiguas.
+    // garantiza que los aceptados no queden desplazados por pendientes antiguos.
     const grupos = [];
+    const projectionPendientes = { projection: require('./pending_document_reads').projection };
     grupos.push(await col.find({ ...baseQuery, estado: 'aceptado', pendientes: { $exists: true, $ne: {} } },
-      { projection: require('./pending_document_reads').projection }).limit(10).toArray());
+      projectionPendientes).limit(10).toArray());
+    if (api_mensajes_confirmacion_habilitada !== true) {
+      grupos.push(await col.find({
+        ...baseQuery,
+        estado: 'pendiente',
+        pendientes: { $exists: true, $nin: [null, {}] },
+        exclusionPermanente: { $ne: true },
+        'deferredApi.active': { $ne: true }
+      }, projectionPendientes).sort({ pedidoAt: 1, updatedAt: 1 }).limit(10).toArray());
+    }
     const docsById = new Map();
     for (const grupo of grupos) {
       for (const doc of (Array.isArray(grupo) ? grupo : [])) {
@@ -8649,6 +8658,21 @@ async function recuperarLotePersistidoApiMensajes() {
         continue;
       }
       if (doc.estado === 'pendiente') {
+        if (api_mensajes_confirmacion_habilitada !== true) {
+          // En modo directo, entregar el adjunto que ya está bajo custodia de
+          // Asisto. No marcarlo E sin enviarlo ni tocar bajas permanentes.
+          if (doc.exclusionPermanente === true) continue;
+          const itemsPendientes = pendientesConfirmacionApiMensajesArray(doc);
+          const item = itemsPendientes.find(i => requiereConfirmacionPrioridadApiMensajes(i?.prioridad)) || itemsPendientes[0] || {};
+          const permiso = await estadoConfirmacionApiMensajes(doc.nroTel, item.agente_id_desc_msj, item.prioridad);
+          if (!permiso.autorizado) continue;
+          const proc = await procesarPendientesDocConfirmacionApiMensajes(doc, 'E', 'confirmacion_deshabilitada_envio_directo');
+          resumen.pendientesAceptados += Number(proc?.total || 0);
+          resumen.procesadosOk += Number(proc?.ok || 0);
+          if (proc?.detenidoPor) resumen.detenidoPor = String(proc.detenidoPor);
+          if (Array.isArray(proc?.errores) && proc.errores.length) resumen.errores.push(...proc.errores);
+          continue;
+        }
         // La confirmación ya fue enviada y el documento está bajo custodia de
         // Asisto. No mantener estos registros ocupando el lote P/N del API:
         // se confirman como E sin reenviar ni la solicitud ni el documento.
@@ -9163,6 +9187,19 @@ async function estadoConfirmacionApiMensajes(nroTel, descripcion = '', prioridad
     return { autorizado: true, motivo: 'prioridad_sin_confirmacion', prioridad };
   }
   if (!solicitudPrioridadBloqueada(prioridad) && api_mensajes_confirmacion_habilitada !== true) {
+    // Desactivar el prompt no reactiva una baja permanente anterior.
+    if (!await ensureMongo()) return { autorizado: false, motivo: 'mongo_no_disponible' };
+    const exclusionCol = apiMensajesConfirmacionCollection();
+    if (!exclusionCol) return { autorizado: false, motivo: 'coleccion_no_disponible' };
+    const exclusionDoc = require('./technical_exclusion').effectiveDocument(
+      await exclusionCol.findOne(
+        { _id: apiMensajesConfirmacionId(to) },
+        { projection: { exclusionPermanente: 1, exclusionMotivo: 1, respuestaCancelacion: 1 } }
+      )
+    );
+    if (exclusionDoc?.exclusionPermanente === true || respuestaCancelaApiMensajes(exclusionDoc?.respuestaCancelacion)) {
+      return { autorizado: false, motivo: exclusionDoc?.exclusionMotivo || 'baja_permanente', solicitudEnviada: false };
+    }
     if (api_mensajes_requerir_contacto_o_historial !== true) return { autorizado: true, motivo: 'disabled' };
     const señales = await señalesContactoApiMensajes(to);
     return señales.contactoConocido
