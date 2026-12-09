@@ -1,6 +1,6 @@
 /*script:app_asisto*/
 /*version: 4.05.52 03/12/2026   */
-const ASISTO_SCRIPT_VERSION = '4.05.52';
+const ASISTO_SCRIPT_VERSION = '4.05.53';
 try {
   console.log(`[BOOT] app_asisto version=${ASISTO_SCRIPT_VERSION} file=${__filename} pid=${process.pid}`);
 } catch {}
@@ -8824,7 +8824,7 @@ async function estadoLimiteDiarioApiMensajes(destinatario = '', soloMensajes = f
       numeroFrom: String(getApiMensajesNroTelFrom() || numero || ''),
       channelType: 'api_messages',
       'messages.at': { $gte: desde, $lt: hasta }
-    }, { projection: { contact: 1, messages: 1, windowStartedAt: 1 } }).toArray();
+    }, { projection: { contact: 1, 'messages.at': 1, 'messages.waMessageId': 1, windowStartedAt: 1 } }).toArray();
     if (!Array.isArray(docs)) throw new Error('contador_respuesta_invalida');
     const reales = new Set();
     const mensajes = new Set();
@@ -9473,7 +9473,7 @@ async function registrarRespuestaNoValidaConfirmacionApiMensajes(message) {
         { estado: 'pendiente' },
         { pendientes: { $exists: true } }
       ]
-    }).limit(20).toArray();
+    }, { projection: require('./pending_document_reads').projection }).limit(20).toArray();
 
    const respuestaMs = getWhatsappMessageTimestampMs(message);
    const docsConPendientes = docsPendientes.filter((d) => {
@@ -9690,12 +9690,15 @@ async function ConsultaApiMensajes(){
   consultaApiMensajesRunning = true;
 
   try {
+    // A live reply and an explicit recovery action use their own immediate path.
+    // These deadlines apply only to the background reconciliation pass.
+    let nextTimeoutScan = 0;
+    let nextRecoveryScan = 0;
+    let idlePollMs = 0;
     await sleep(1000);
+    await refreshRuntimeDomainConfig('ready');
 
     while (consulta_api_mensajes_habilitado === true) {
-      await refreshRuntimeDomainConfig('ready');
-
-      if (consulta_api_mensajes_habilitado !== true) break;
 
       if (String(localWsPanelState || '').toLowerCase() === 'paused' || lastPolicyBlocked === true) {
         try { console.log('[WAIT] ConsultaApiMensajes detenida: bot en pausa'); } catch {}
@@ -9726,16 +9729,10 @@ async function ConsultaApiMensajes(){
         return;
       }
 
-      await pollActionsOnce();
-      if (await isWwebMessagesBlockedSafe()) {
-        const waitMs = Math.max(5000, Number(devolver_seg_tele()) || 30000);
-        try { console.log('[WAIT] ConsultaApiMensajes pausada: bot en pausa, no consulta API'); } catch {}
-        try { EscribirLog('[WAIT] ConsultaApiMensajes pausada: bot en pausa, no consulta API', 'event'); } catch {}
-        await sleep(waitMs);
-        continue;
+      if (Date.now() >= nextTimeoutScan) {
+        await procesarTimeoutsPendientesConfirmacionApiMensajes();
+        nextTimeoutScan = Date.now() + 60000;
       }
-
-      await procesarTimeoutsPendientesConfirmacionApiMensajes();
 
       const horarioConsulta = await getConsultaMensajesScheduleStatus();
       logConsultaMensajesScheduleStatus(horarioConsulta);
@@ -9756,9 +9753,13 @@ async function ConsultaApiMensajes(){
         continue;
       }
 
-      await recuperarDiferidosApiMensajes();
-
-      await recuperarLotePersistidoApiMensajes();
+      if (Date.now() >= nextRecoveryScan) {
+        await recuperarDiferidosApiMensajes();
+        const recovery = await recuperarLotePersistidoApiMensajes();
+        // Keep draining useful work at the configured pace.
+        if (recovery?.procesadosOk > 0) idlePollMs = 0;
+        nextRecoveryScan = recovery?.procesadosOk > 0 ? 0 : Date.now() + 30000;
+      }
 
       const nroTelFrom = getApiMensajesNroTelFrom();
       if (!api2 || !api3 || !key || !nroTelFrom) {
@@ -9823,12 +9824,15 @@ async function ConsultaApiMensajes(){
           continue;
         }
 
-        if (!Array.isArray(jsonResp) || !jsonResp[0]) {
-          await sleep(Number(devolver_seg_tele()) || 30000);
+        const batch = Array.isArray(jsonResp) ? jsonResp[0] : null;
+        const unidadesRecibidas = prepararUnidadesApiMensajes(batch?.mensajes, batch?.destinatarios);
+        if (!unidadesRecibidas.length) {
+          const baseMs = Math.max(1000, Number(devolver_seg_tele()) || 30000);
+          idlePollMs = Math.max(baseMs, Math.min(30000, idlePollMs * 2));
+          await sleep(idlePollMs);
           continue;
         }
-
-        const unidadesRecibidas = prepararUnidadesApiMensajes(jsonResp[0].mensajes, jsonResp[0].destinatarios);
+        idlePollMs = 0;
         let persistenciaLote = { ok: false, duplicados: new Set(), asumibles: new Set(), inciertos: new Set() };
         while (!persistenciaLote.ok) {
           persistenciaLote = await guardarLoteRecibidoApiMensajes(unidadesRecibidas);
@@ -10209,6 +10213,7 @@ async function ConsultaApiMensajes(){
 
 function startConsultaApiMensajesIfEnabled(source = '') {
   try {
+    if (consultaApiMensajesRunning) return;
     if (consulta_api_mensajes_habilitado !== true) {
       console.log("ConsultaApiMensajes deshabilitado" + (source ? " source=" + source : ""));
       return;

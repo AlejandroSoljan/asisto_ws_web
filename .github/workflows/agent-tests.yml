@@ -1,0 +1,15 @@
+name: Agent tests
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  build:
+    name: build (24.x)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+      - run: node --check app_asisto_ws.js
+      - run: node --test test/*.test.js tests/*.test.js
