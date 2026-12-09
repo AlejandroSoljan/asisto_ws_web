@@ -15,7 +15,7 @@ async function save(collection, identity, state, config, now, sent = false) {
 async function validate({ collection, identity, client, jid, config, now = Date.now(), delay = ms => new Promise(r => setTimeout(r, ms)) }) {
   if (!collection) return { state: 'unknown', reason: 'cache_unavailable' };
   try {
-    const doc = await collection.findOne({ _id: identity._id });
+    const doc = await collection.findOne({ _id: identity._id }, { projection: { phoneValidation: 1 } });
     const cached = doc?.phoneValidation;
     // Negative library lookups can be false negatives, even when repeated.
     // Never trust the negative cache produced by previous versions.

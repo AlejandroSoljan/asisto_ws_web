@@ -1,6 +1,6 @@
 /*script:app_asisto*/
-/*version: 4.05.37 22/10/2026   */
-const ASISTO_SCRIPT_VERSION = '4.05.37';
+/*version: 4.05.52 03/12/2026   */
+const ASISTO_SCRIPT_VERSION = '4.05.53';
 try {
   console.log(`[BOOT] app_asisto version=${ASISTO_SCRIPT_VERSION} file=${__filename} pid=${process.pid}`);
 } catch {}
@@ -432,6 +432,8 @@ class BaileysCompatClient extends EventEmitter {
     this._contacts = new Map();
     this._lidToPn = new Map();
     this._pnToLid = new Map();
+    this._confirmationCopyRequests = new Map();
+    this._confirmationHistory = require('./baileys_confirmation_repair').createHistoryRequester();
 
     // Cache sólo para compatibilidad reciente (confirmaciones, ACK y fetchMessages).
     // Antes estos Maps podían crecer durante toda la vida del proceso.
@@ -489,8 +491,11 @@ class BaileysCompatClient extends EventEmitter {
     const authKeys = (typeof b.makeCacheableSignalKeyStore === 'function')
       ? b.makeCacheableSignalKeyStore(state.keys, BAILEYS_SILENT_LOGGER)
       : state.keys;
+    this._authKeys = authKeys;
 
+    const versionOptions = await require('./baileys_socket_version').getSocketVersion(b);
     const socket = makeWASocket({
+      ...versionOptions,
       auth: { creds: state.creds, keys: authKeys },
       logger: BAILEYS_SILENT_LOGGER,
       printQRInTerminal: false,
@@ -592,8 +597,32 @@ class BaileysCompatClient extends EventEmitter {
       try {
         const messages = Array.isArray(event.messages) ? event.messages : [];
         for (const raw of messages) {
+          if (!raw?.message && raw?.key?.id && raw.key.fromMe === false && raw.messageStubType != null &&
+              raw.messageStubType === this._baileys?.proto?.WebMessageInfo?.StubType?.CIPHERTEXT) {
+            const peer = this._messageRemoteJid(raw);
+            if (/@(?:s\.whatsapp\.net|lid)$/i.test(peer)) {
+              EscribirLog('[BAILEYS] mensaje entrante pendiente de descifrar chat=' + peer +
+                ' id=' + raw.key.id + ' timestamp=' + String(raw.messageTimestamp || ''), 'event');
+              this._recoverConfirmationStub(raw).catch(() => {});
+            }
+            continue;
+          }
           if (!raw?.key?.id || !raw?.message) continue;
+          let peer = this._messageRemoteJid(raw);
+          if (peer.endsWith('@lid') && this._socket?.signalRepository?.lidMapping) {
+            peer = await this._resolvePnForLid(peer);
+          }
+          const requested = event.requestId && this._confirmationCopyRequests.get(raw.key.id);
+          const originalAt = Number(raw.messageTimestamp) * 1000;
+          if (requested && (raw.key.fromMe !== false || peer !== requested.peer ||
+              !Number.isFinite(originalAt) || originalAt <= requested.since || originalAt > Date.now())) continue;
           const wrapped = this._cacheAndWrap(raw);
+          // An explicit repair only supplies authenticated history to the
+          // confirmation worker. Never replay an old message through the bot.
+          if (requested) {
+            await logIncomingConversationForAnalysis(wrapped, 'baileys_primary_history');
+            continue;
+          }
           // append suele ser historial/sync; no debe disparar el bot.
           if (event.type !== 'notify') continue;
           this.emit('message_create', wrapped);
@@ -631,10 +660,10 @@ class BaileysCompatClient extends EventEmitter {
     socket.ev.on('messaging-history.set', async (history = {}) => {
       try {
         for (const c of (history.contacts || [])) this._cacheContact(c);
+        for (const map of (history.lidPnMappings || [])) this._rememberLidMapping(map);
         for (const m of (history.messages || [])) {
           if (m?.key?.id && m?.message) this._cacheAndWrap(m);
         }
-        for (const map of (history.lidPnMappings || [])) this._rememberLidMapping(map);
       } catch (e) {
         try { console.log('[BAILEYS] history cache error:', e?.message || e); } catch {}
       }
@@ -676,7 +705,9 @@ class BaileysCompatClient extends EventEmitter {
       .map(baileysToJid)
       .filter(Boolean);
     for (const id of ids) this._contacts.set(id, { ...(this._contacts.get(id) || {}), ...contact });
-    if (contact.lid && contact.phoneNumber) this._rememberLidMapping({ lid: contact.lid, pn: contact.phoneNumber });
+    const lid = ids.find(id => id.endsWith('@lid'));
+    const pn = ids.find(id => id.endsWith('@s.whatsapp.net'));
+    if (lid && pn) this._rememberLidMapping({ lid, pn });
   }
 
   _messageRemoteJid(raw) {
@@ -686,6 +717,8 @@ class BaileysCompatClient extends EventEmitter {
     if (/@lid$/i.test(remote) && /@s\.whatsapp\.net$/i.test(alt)) {
       this._rememberLidMapping({ lid: remote, pn: alt });
       remote = alt;
+    } else if (/@s\.whatsapp\.net$/i.test(remote) && /@lid$/i.test(alt)) {
+      this._rememberLidMapping({ lid: alt, pn: remote });
     } else if (/@lid$/i.test(remote) && this._lidToPn.get(remote)) {
       remote = this._lidToPn.get(remote);
     }
@@ -980,6 +1013,42 @@ class BaileysCompatClient extends EventEmitter {
     };
   }
 
+  async _recoverConfirmationStub(raw) {
+    if (api_mensajes_confirmacion_habilitada !== true || this._state !== 'CONNECTED') return;
+    const peer = await this._resolvePnForLid(this._messageRemoteJid(raw));
+    const match = /^(\d{10,15})@s\.whatsapp\.net$/.exec(peer);
+    if (!match) return;
+    const pending = await pendingBaileysConfirmation(match[1]);
+    const at = Number(raw.messageTimestamp) * 1000;
+    if (!pending || !Number.isFinite(at) || at <= pending.since || at > Date.now()) return;
+    await this.requestConfirmationCopy(raw.key, peer, pending.since);
+    await this.requestPendingHistory(match[1], pending.since, raw);
+  }
+
+  async requestPendingHistory(phone, since, raw) {
+    const socket = this._socket;
+    if (!socket?.fetchMessageHistory || this._state !== 'CONNECTED') return;
+    const timestampMs = Number(raw?.messageTimestamp) * 1000;
+    const key = raw?.key;
+    if (!key?.id || typeof key.fromMe !== 'boolean' || timestampMs <= since || timestampMs > Date.now() ||
+        !Number.isFinite(timestampMs) || await this._resolvePnForLid(this._messageRemoteJid(raw)) !== phone + '@s.whatsapp.net') return;
+    await this._confirmationHistory(phone, since, () => socket.fetchMessageHistory(30,
+      { remoteJid: key.remoteJid, id: key.id, fromMe: key.fromMe }, timestampMs));
+  }
+
+  async requestConfirmationCopy(key, peer, since) {
+    if (!this._socket?.requestPlaceholderResend || !key.id || key.fromMe !== false) return false;
+    const now = Date.now();
+    for (const [id, item] of this._confirmationCopyRequests) {
+      if (now - item.at > 3600000) this._confirmationCopyRequests.delete(id);
+    }
+    if (this._confirmationCopyRequests.has(key.id) || this._confirmationCopyRequests.size >= 60) return false;
+    this._confirmationCopyRequests.set(key.id, { at: now, peer, since });
+    // Omit msgData so the phone supplies the actual identity and timestamp.
+    const requestId = await this._socket.requestPlaceholderResend({ remoteJid: key.remoteJid, fromMe: false, id: key.id });
+    return !!requestId && requestId !== 'RESOLVED';
+  }
+
   async getChatById(id) {
     const jid = baileysToJid(id);
     const self = this;
@@ -987,12 +1056,22 @@ class BaileysCompatClient extends EventEmitter {
       _data: { id: jid },
       async fetchMessages(options = {}) {
         const limit = Math.max(1, Number(options.limit || 50) || 50);
-        let list = self._messagesByChat.get(jid) || [];
-        if (!list.length && /@s\.whatsapp\.net$/i.test(jid)) {
-          const lid = self._pnToLid.get(jid);
-          if (lid) list = self._messagesByChat.get(lid) || [];
+        if (!self._pnToLid.has(jid) && /^\d+@s\.whatsapp\.net$/.test(jid) && self._authKeys &&
+            [...self._messagesByChat.keys()].some(k => k.endsWith('@lid'))) {
+          const number = jid.split('@')[0];
+          try {
+            const mapping = await self._authKeys.get('lid-mapping', [number]);
+            if (/^\d+$/.test(mapping?.[number] || '')) await self._resolvePnForLid(mapping[number] + '@lid');
+          } catch { /* The directly identified messages are still available. */ }
         }
-        return list.slice(-limit).reverse().map((raw) => self._findCachedWrappedMessage(raw?.key?.id) || self._wrapMessage(raw));
+        const list = self._messagesByChat.get(jid) || [];
+        const alias = self._pnToLid.get(jid);
+        const byId = new Map();
+        for (const raw of [...(self._messagesByChat.get(alias) || []), ...list]) {
+          if (self._messageRemoteJid(raw) === jid || !alias) byId.set(raw.key.id, raw);
+        }
+        return [...byId.values()].sort((a, b) => Number(b.messageTimestamp) - Number(a.messageTimestamp))
+          .slice(0, limit).map(raw => self._wrapMessage(raw));
       }
     };
   }
@@ -1146,11 +1225,12 @@ function createControlApiClient(options = {}) {
   });
 
   function configure(next = {}) {
+    const previous = JSON.stringify([baseUrl, token, tenantId, numero]);
     if (next.baseUrl !== undefined) baseUrl = normalizeBaseUrl(next.baseUrl);
     if (next.token !== undefined) token = String(next.token || '').trim();
     if (next.tenantId !== undefined) tenantId = String(next.tenantId || '').trim().toUpperCase();
     if (next.numero !== undefined) numero = String(next.numero || '').replace(/\D/g, '');
-    readyUntil = 0;
+    if (previous !== JSON.stringify([baseUrl, token, tenantId, numero])) readyUntil = 0;
   }
 
   function isConfigured() {
@@ -4890,7 +4970,7 @@ async function getPolicySafe() {
    // La pausa del panel puede estar guardada como paused/messagesBlocked/etc.
     if (dataBackendReady() && or.length) {
       const p0 = await getDataCollection('wa_wweb_policies').findOne({ $or: or });
-      if (p0) return p0;
+      if (p0 || isControlApiConfigured()) return p0;
     }
 
     if (!PolicyModel) return null;
@@ -5961,8 +6041,12 @@ async function createClientIfNeeded(opts = {}) {
       // Con LocalAuth no queremos que whatsapp-web.js borre la carpeta de sesión en auth_failure.
       // Con RemoteAuth sí conviene reiniciar.
       restartOnAuthFail: useRemoteAuth,
+      webVersionCache: { type: 'none' },
       puppeteer: {
         headless: headless,
+        // Existing WhatsApp sessions can take longer than Puppeteer's 180s
+        // CDP default while restoring. Keep the call bounded, with 5 minutes.
+        protocolTimeout: 300_000,
         args: [
           '--no-sandbox',
           '--disable-setuid-sandbox',
@@ -5986,8 +6070,9 @@ async function createClientIfNeeded(opts = {}) {
             dataPath: getAuthBasePath()
           })
     });
+    require('./wweb_auth_readiness').install(client);
     try { client.__transport = 'wwebjs'; } catch {}
-    try { EscribirLog(`[WWEB_ENGINE] usando whatsapp-web.js clientId=${clientId} auth_mode=${useRemoteAuth ? 'remote' : 'local'}`, 'event'); } catch {}
+    try { EscribirLog(`[WWEB_ENGINE] usando whatsapp-web.js clientId=${clientId} auth_mode=${useRemoteAuth ? 'remote' : 'local'} protocolTimeout=300000`, 'event'); } catch {}
   }
 
   attachClientHandlers();
@@ -6002,6 +6087,7 @@ const automaticSendIds = new Map();
 const automaticSendsInFlight = new Set();
 const browserTransportRecovery = require('./browser_transport_recovery');
 const recoverBrowserTransport = browserTransportRecovery.createBrowserRecovery();
+let startupBrowserRecoveryUsed = process.env.ASISTO_STARTUP_BROWSER_RECOVERY_ATTEMPT === '1';
 let browserRecoveryScheduled = false;
 function requestBrowserRecovery(error) {
   if (!isWwebJsEngine() || !isOwner || clearAuthInFlight || browserRecoveryScheduled ||
@@ -6037,7 +6123,11 @@ setInterval(async () => {
   } catch (e) { requestBrowserRecovery(e); }
   finally { clearTimeout(timeout); browserHealthChecking = false; }
 }, 30000).unref();
-async function safeSend(to, content, opts) {
+async function waitForSendHours() {
+  return require('./send_hours').waitUntilAllowed(getConsultaMensajesScheduleStatus, sleep, logConsultaMensajesScheduleStatus);
+}
+
+async function safeSend(to, content, opts, beforeDispatch) {
   if (isWwebJsEngine()) await require('./wweb_chat_resolution').install(client);
   for (let attempt = 1; attempt <= 3; attempt++) {
     let dispatchStarted = false;
@@ -6053,6 +6143,9 @@ async function safeSend(to, content, opts) {
        const sendOpts = (opts && typeof opts === 'object') ? { ...opts } : {};
       if (typeof sendOpts.sendSeen === 'undefined') sendOpts.sendSeen = false;
       if (browserRecoveryScheduled || restartInFlight || clearAuthInFlight) throw Error('browser recovery in progress');
+      await waitForSendHours();
+      if (browserRecoveryScheduled || restartInFlight || clearAuthInFlight || await isWwebMessagesBlockedSafe()) throw Error('send blocked after schedule wait');
+      if (beforeDispatch) await beforeDispatch();
       dispatchStarted = true;
       const sending = client.sendMessage(to, content, sendOpts).then(sent => {
         automaticSendIds.set(getOutgoingStatMessageId(sent), Date.now());
@@ -6475,9 +6568,7 @@ async function startClientInitialize(options = {}) {
         try {
           EscribirLog('[AUTO_UPDATE] el chequeo de versión falló; se continúa iniciando WhatsApp con la versión instalada.', 'event');
         } catch {}
-        // Un fallo de Git/auto-update NO debe dejar la sesión clavada en "starting".
-        // Continuamos con createClientIfNeeded()/initializeWithRetry usando el código instalado.
-        return;
+        // Continue with the installed version on update failure; do not strand starting.
       }
     
     }
@@ -6516,6 +6607,25 @@ async function startClientInitialize(options = {}) {
       console.log("Error al inicializar WhatsApp:", e?.message || e);
       EscribirLog("Error al inicializar WhatsApp: " + String(e?.message || e), "error");
 
+      // The health watchdog runs only once online. Cover the same CDP failure
+      // during initialize, but persist a one-restart marker across the process
+      // replacement to avoid an endless restart loop. Never clear LocalAuth.
+      if (isWwebJsEngine() && browserTransportRecovery.isBrowserTransportError(e)) {
+        if (browserTransportRecovery.canAttemptStartupRecovery(startupBrowserRecoveryUsed)) {
+          startupBrowserRecoveryUsed = true;
+          process.env.ASISTO_STARTUP_BROWSER_RECOVERY_ATTEMPT = '1';
+          if (requestBrowserRecovery(e)) {
+            try { EscribirLog('[INIT_RECOVERY] browser transport failure; one automatic process restart scheduled; authentication preserved', 'error'); } catch {}
+            return;
+          }
+        } else {
+          localWsPanelState = 'disconnected';
+          try { await updateLockStateSafe('disconnected'); } catch {}
+          try { await pushHistory('initialize_browser_recovery_exhausted', { reason: String(e?.message || e), pid: process.pid }); } catch {}
+          try { EscribirLog('[INIT_RECOVERY] startup browser recovery already used; leaving disconnected for diagnostics', 'error'); } catch {}
+        }
+      }
+
       // Este error aparece cuando el poll intenta inicializar 2 veces y el Chrome anterior sigue vivo
       const msg = String(e?.message || e || "");
       if (msg.includes("browser is already running")) {
@@ -6527,6 +6637,8 @@ async function startClientInitialize(options = {}) {
       try { await destroyClientHard(client); } catch {}
       try { client = null; } catch {}
       clearAuthReadyWatchdog('initialize_error');
+      await updateLockStateSafe('disconnected');
+      await pushHistory('initialize_failed', { reason: String(e?.message || e).slice(0,600), stack: String(e?.stack || '').slice(0,1800), authPreserved: true });
     }
 
   } finally {
@@ -6755,6 +6867,37 @@ async function handleActionDoc(doc) {
   const isPanelRestartButton = reasonLower.includes('phone_web_restart') || reasonLower.includes('panel_restart');
 
   try {
+    if (action === 'recover_baileys_confirmation' || action === 'recover_baileys_chat_history') {
+      const phone = String(doc?.payload?.phone || '');
+      if (!/^\d{10,15}$/.test(phone) || client?.__transport !== 'baileys') return 'invalid_confirmation_request';
+      if (getClientInfoUser() !== apiMensajesConfirmacionNumeroFrom()) return 'sender_account_mismatch';
+      const pending = await pendingBaileysConfirmation(phone);
+      if (!pending || new Date(doc.payload.sentAt).getTime() !== pending.since) return 'request_changed';
+      const keys = await require('./baileys_confirmation_repair').readCandidates(
+        logFilePath_event, pending.since, phone, getClientInfoUser(), jid => client._resolvePnForLid(jid));
+      const history = await (await client.getChatById(phone + '@c.us')).fetchMessages({ limit: 30 });
+      if (action === 'recover_baileys_chat_history') {
+        const log = getDataCollection('wa_wweb_message_log');
+        const outgoing = await log.findOne({ tenantId: apiMensajesConfirmacionTenantId(),
+          numero: getClientInfoUser(), contact: phone, direction: 'out', at: { $gt: new Date(pending.since + 2000) } },
+        { sort: { at: -1 }, projection: { at: 1, messageId: 1, contact: 1, direction: 1 } });
+        const anchor = require('./baileys_confirmation_repair').historyAnchor(phone, pending.since, keys, outgoing);
+        if (!anchor) return 'no_later_history_anchor';
+        const socket = client._socket;
+        if (!socket?.fetchMessageHistory || await client.getState() !== 'CONNECTED') return 'socket_unavailable';
+        const { remoteJid, id, fromMe, timestampMs } = anchor;
+        const receipt = await socket.fetchMessageHistory(30, { remoteJid, id, fromMe }, timestampMs);
+        return receipt ? 'history_requested_from_primary' : 'history_request_unconfirmed';
+      }
+      let requested = 0;
+      for (const key of keys) {
+        if (history.some(m => m.id?.id === key.id && m.fromMe === false && m.body)) continue;
+        if (await client.requestConfirmationCopy(key, phone + '@s.whatsapp.net', pending.since)) requested++;
+      }
+      return JSON.stringify({ status: 'confirmation_history_checked', cached: history.length,
+        cachedInbound: history.filter(m => !m.fromMe && Number(m.__baileysRaw?.messageTimestamp) * 1000 > pending.since).length,
+        recordedInboundKeys: keys.length, requestedFromPhone: requested });
+    }
     if (action === 'inspect_es_mensajes_pending') {
       if (tenantId !== 'SDG') return { status: 'unavailable_for_tenant' };
       const odbcRuntime = getOdbcModule();
@@ -6981,6 +7124,26 @@ async function handleActionDoc(doc) {
       return 'message_sent';
     }
 
+    if (['process_recipient_requested_documents', 'process_operator_requested_documents'].includes(action)) {
+      const phone = String(doc.payload?.phone || '');
+      if (!/^\d{10,15}$/.test(phone) || !isOwner || !doc.lockId || doc.lockId !== lockId ||
+          getClientInfoUser() !== apiMensajesConfirmacionNumeroFrom() || await client.getState() !== 'CONNECTED' ||
+          await isWwebMessagesBlockedSafe() || !(await isIncomingClientAllowedLocal(phone + '@c.us')).allowed) return 'sender_or_policy_blocked';
+      const col = apiMensajesConfirmacionCollection();
+      const current = await col.findOne({ _id: apiMensajesConfirmacionId(phone),
+        tenantId: apiMensajesConfirmacionTenantId(), numeroFrom: getClientInfoUser(), nroTel: phone,
+        estado: 'pendiente', exclusionPermanente: { $ne: true }, 'autorizacionDocumentos.actionId': String(doc._id) },
+      { projection: { ...require('./pending_document_reads').projection, autorizacionDocumentos: 1 } });
+      const batch = require('./pending_document_batch');
+      const source = action === 'process_operator_requested_documents' ? 'orden_explicita_operador' : 'solicitud_directa_destinatario';
+      const selected = batch.selectBatch(current, String(doc._id), phone, Date.now(), source);
+      if (!Object.keys(selected).length) return 'no_matching_requested_documents';
+      const chat = await client.getChatById(phone + '@c.us');
+      const history = await chat.fetchMessages({ limit: 30 });
+      if (batch.hasWithdrawal(history, phone, current.pedidoAt,
+          body => respuestaCancelaApiMensajes(body) || respuestaBajaApiMensajes(body))) return 'withdrawal_in_chat';
+      return await procesarPendientesDocConfirmacionApiMensajes({ ...current, pendientes: selected }, 'E', source, true);
+    }
     if (['process_pending_api_messages', 'recover_pending_api_messages'].includes(action)) {
       EscribirLog('Accion RECUPERAR PENDIENTES API recibida: ' + reason, 'event');
       const recovery = await recuperarLotePersistidoApiMensajes();
@@ -7203,7 +7366,7 @@ async function loadConsultaMensajesHoursFromDb(force = false) {
     if (!force && consultaMensajesHoursCache.expiresAt > now) return consultaMensajesHoursCache.hours;
 
     if (!tenantId || !await ensureMongo() || !dataBackendReady()) {
-      consultaMensajesHoursCache = { expiresAt: now + 30000, hours: null, updatedAt: null };
+      consultaMensajesHoursCache = { expiresAt: now + 30000, hours: null, updatedAt: null, lookupComplete: false };
       return null;
     }
 
@@ -7216,10 +7379,12 @@ async function loadConsultaMensajesHoursFromDb(force = false) {
     consultaMensajesHoursCache = {
       expiresAt: now + 30000,
       hours: _consultaMensajesHasAnyHours(hours) ? hours : null,
+      lookupComplete: true,
       updatedAt: doc?.updatedAt || null
     };
     return consultaMensajesHoursCache.hours;
   } catch (e) {
+    consultaMensajesHoursCache = { expiresAt: 0, hours: null, updatedAt: null, lookupComplete: false };
     try { EscribirLog('loadConsultaMensajesHoursFromDb error: ' + String(e?.message || e), 'error'); } catch {}
     return null;
   }
@@ -7253,26 +7418,16 @@ async function getConsultaMensajesScheduleStatus() {
   }
 
   const hours = await loadConsultaMensajesHoursFromDb();
-  if (!_consultaMensajesHasAnyHours(hours)) {
-    return { allowed: true, reason: 'no_hours_configured' };
+  // No configured schedule is unrestricted unless the tenant explicitly asked
+  // for a restriction. Preserve legacy domains such as GPN (no hours/flag).
+  const explicit = tenantConfig?.consulta_mensajes_respetar_horarios ??
+    tenantConfig?.consultaMensajesRespetarHorarios ?? tenantConfig?.consulta_api_mensajes_respetar_horarios ??
+    tenantConfig?.respetar_horarios_consulta_mensajes;
+  if (!_consultaMensajesHasAnyHours(hours) && consultaMensajesHoursCache.lookupComplete === true && explicit === undefined &&
+      !process.env.CONSULTA_MENSAJES_RESPETAR_HORARIOS && !process.env.CONSULTA_API_MENSAJES_RESPETAR_HORARIOS) {
+    return { allowed: true, reason: 'no_schedule_restriction_configured' };
   }
-
-  const now = getConsultaMensajesNowArgentinaParts();
-  const ranges = Array.isArray(hours[now.dayKey]) ? hours[now.dayKey] : [];
-  const slots = ranges.map((r) => `${r.from}-${r.to}`).join(', ');
-
-  if (!ranges.length) {
-    return { allowed: false, reason: 'day_closed', dayKey: now.dayKey, hhmm: now.hhmm, slots: '' };
-  }
-
-  const inside = ranges.some((r) => now.minutes >= r.fromM && now.minutes <= r.toM);
-  return {
-    allowed: inside,
-    reason: inside ? 'inside_range' : 'outside_range',
-    dayKey: now.dayKey,
-    hhmm: now.hhmm,
-    slots
-  };
+  return require('./send_hours').evaluate(hours);
 }
 
 function logConsultaMensajesScheduleStatus(status) {
@@ -7332,6 +7487,12 @@ function addUniquePhoneCandidate(list, value) {
 }
 
 async function phoneCandidatesConfirmacionApiMensajes(message) {
+  if (client?.__transport === 'baileys') {
+    const from = baileysToJid(message?.from || message?._data?.from || '');
+    const resolved = /@lid$/i.test(from) ? await client._resolvePnForLid(from) : from;
+    const phone = /^(\d+)@s\.whatsapp\.net$/i.exec(resolved);
+    return phone ? [phone[1]] : [];
+  }
   const out = [];
   try {
     const resolved = onlyDigits(await resolvePhoneFromIncomingMessage(message));
@@ -7537,6 +7698,7 @@ async function guardarPendienteConfirmacionApiMensajes(nroTel, data) {
       updatedAt: now
     };
 
+    if (item.content) item.contentHuella = huellaDocumentoPendienteApiMensajes(to, item);
     await col.updateOne(
       { _id: apiMensajesConfirmacionId(to) },
       {
@@ -7703,7 +7865,7 @@ async function marcarDocumentoPorHuellaApiMensajes(docId, huella, sentMessage, i
   }
 }
 
-async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo) {
+async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo, scopedBatch = false) {
   const col = apiMensajesConfirmacionCollection();
   if (!col || !doc) return { total: 0, ok: 0 };
   const pendientes = pendientesConfirmacionApiMensajesArray(doc);
@@ -7755,6 +7917,7 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
       }
 
       if (accion === 'E') {
+        if (!(await getConsultaMensajesScheduleStatus()).allowed) { detenidoPor = 'fuera_horario'; break; }
         // El cupo limita el inicio de solicitudes nuevas. Una vez que el cliente
         // respondió y el documento quedó aceptado, hay que completar ese envío:
         // bloquearlo aquí deja un OK válido retenido indefinidamente.
@@ -7769,13 +7932,40 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
         let contentNombre = item.content_nombre;
         if (contentNombre == null || contentNombre === '') contentNombre = 'archivo';
         const msj = String(item.msj || '');
-        const contenido = item.content;
+        let contenido = item.content;
         let sentApiMensaje = null;
-        const huellaDocumento = contenido != null && String(contenido) !== ''
-          ? huellaDocumentoPendienteApiMensajes(to, item)
-          : '';
+        let huellaDocumento = item.contentHuella || (contenido ? huellaDocumentoPendienteApiMensajes(to, item) : '');
+        let batchFilter = null;
+        let verifyBatch;
+        if (scopedBatch) {
+          const stored = await require('./pending_document_reads').readAttachment(col, doc, pendingKey, item);
+          if (!stored) continue;
+          contenido = stored.content;
+          const digest = huellaDocumentoPendienteApiMensajes(to, stored);
+          batchFilter = require('./pending_document_batch').claimFilter(doc, pendingKey, item, digest);
+          if (!batchFilter || (huellaDocumento && digest !== huellaDocumento)) continue;
+        }
         let envioYaRegistrado = !!item.envioCompletadoAt ||
           await pendienteYaRegistradoComoEnviadoApiMensajes(to, idDest, idRenglon);
+        // Legacy records need the original digest for cross-ID deduplication.
+        // Save it once so subsequent uncertain-send checks need only metadata.
+        if (!envioYaRegistrado && item.contentDeferred && !huellaDocumento) {
+          const stored = await require('./pending_document_reads').readAttachment(col, doc, pendingKey, item);
+          if (!stored) continue;
+          contenido = stored.content;
+          huellaDocumento = huellaDocumentoPendienteApiMensajes(to, stored);
+          if (!huellaDocumento) throw new Error('No se pudo verificar la huella del adjunto');
+          if (!Array.isArray(doc.pendientes)) {
+            const field = 'pendientes.' + pendingKey;
+            const saved = await col.updateOne({
+              _id: doc._id, [field + '.id_msj_dest']: idDest,
+              [field + '.id_msj_renglon']: idRenglon, [field + '.guardadoAt']: stored.guardadoAt ?? null,
+              [field + '.updatedAt']: stored.updatedAt ?? null,
+              [field + '.contentHuella']: { $in: [null, huellaDocumento] }
+            }, { $set: { [field + '.contentHuella']: huellaDocumento } });
+            if (saved?.matchedCount !== 1) continue;
+          }
+        }
         if (!envioYaRegistrado && huellaDocumento) {
           const envioPersistido = await envioDocumentoPorHuellaApiMensajes(doc._id, huellaDocumento);
           if (envioPersistido?.wsId) {
@@ -7797,6 +7987,7 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
         if (!envioYaRegistrado && !item.envioClaimedAt) {
           const validity = await require('./phone_validity_cache').validate({ collection: col, identity: phoneValidationIdentity(to), client, jid: nroTelFormat, config: tenantConfig });
           if (validity.state === 'invalid') {
+            if (scopedBatch) { detenidoPor = 'numero_invalido'; continue; }
             const marked = await actualizarEstadoUnidadApiMensajes(url_confirma_msg, 'I', null, { Id_msj_dest: idDest, Id_msj_renglon: idRenglon, __renglones: item.renglones });
             if (marked) await eliminarPendientePersistidoApiMensajes(to, idDest, idRenglon);
             continue;
@@ -7847,11 +8038,22 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
             continue;
           }
           if (!envioYaRegistrado) {
+          // Load before the claim: a failed read must never create an uncertain
+          // reservation or turn an attachment into a text-only send.
+          if (item.contentDeferred && !contenido) {
+            const stored = await require('./pending_document_reads').readAttachment(col, doc, pendingKey, item);
+            if (!stored || huellaDocumentoPendienteApiMensajes(to, stored) !== huellaDocumento) continue;
+            contenido = stored.content;
+          }
           const claimAt = new Date();
           const claim = await col.updateOne(
             {
               _id: doc._id,
+              exclusionPermanente: { $ne: true },
+              ...(doc.estado === 'aceptado' ? { estado: 'aceptado' } : {}),
+              ...batchFilter,
               [`pendientes.${pendingKey}`]: { $exists: true },
+              ...(item.contentDeferred && !Array.isArray(doc.pendientes) ? { [`pendientes.${pendingKey}.contentHuella`]: huellaDocumento } : {}),
               [`pendientes.${pendingKey}.envioCompletadoAt`]: { $exists: false },
               [`pendientes.${pendingKey}.envioClaimedAt`]: { $exists: false }
             },
@@ -7863,6 +8065,20 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
             } }
           );
           if (Number(claim?.matchedCount || 0) !== 1) continue;
+          if (scopedBatch) {
+            const claimed = { _id: doc._id, [`pendientes.${pendingKey}.envioClaimedAt`]: claimAt,
+              [`pendientes.${pendingKey}.envioCompletadoAt`]: { $exists: false } };
+            verifyBatch = async () => {
+              const current = await col.findOne({ ...claimed, ...batchFilter, exclusionPermanente: { $ne: true },
+                [`pendientes.${pendingKey}.contentHuella`]: huellaDocumento,
+                'autorizacionDocumentos.expiresAt': { $gt: new Date() } }, { projection: { _id: 1 } });
+              if (current && isOwner && getClientInfoUser() === apiMensajesConfirmacionNumeroFrom() &&
+                  (await getConsultaMensajesScheduleStatus()).allowed) return;
+              // This callback runs before the first transport call for this claim.
+              await col.updateOne(claimed, { $unset: { [`pendientes.${pendingKey}.envioClaimedAt`]: '' } });
+              throw Error('La autorización puntual cambió antes del envío');
+            };
+          }
           // Si otro camino ya registró el envío antes de esta reserva,
           // sólo queda informar E al API, sin volver a mandar WhatsApp.
           envioYaRegistrado = await pendienteYaRegistradoComoEnviadoApiMensajes(to, idDest, idRenglon);
@@ -7883,7 +8099,7 @@ async function procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo)
             caption: msj,
             linkPreview: false,
             sendMediaAsDocument: mimeType === 'application/pdf'
-          }), { idDest, idRenglon });
+          }, verifyBatch), { idDest, idRenglon });
           apiMensajesFallosConsecutivos = 0;
           await recordApiMensajesBillingWindow(to, {
             sentMessage: sentApiMensaje,
@@ -7987,7 +8203,7 @@ async function procesarPendientesConfirmacionApiMensajes(phoneCandidates, accion
     if (!col) return { total: 0, ok: 0 };
     const query = queryConfirmacionApiMensajesByPhones(phoneCandidates);
     if (!query) return { total: 0, ok: 0 };
-    const docs = await col.find(query).limit(20).toArray();
+    const docs = await col.find(query, { projection: require('./pending_document_reads').projection }).limit(20).toArray();
     let total = 0, ok = 0;
     for (const doc of docs) {
       const res = await procesarPendientesDocConfirmacionApiMensajes(doc, accion, motivo);
@@ -8019,7 +8235,13 @@ async function procesarTimeoutsPendientesConfirmacionApiMensajes() {
       pendientes: { $exists: true, $nin: [null, {}] },
       exclusionPermanente: { $ne: true },
       'deferredApi.active': { $ne: true }
-    }).limit(50).toArray();
+    }, { projection: {
+      pedidoAt: 1, pendientesUpdatedAt: 1, exclusionPermanente: 1, 'deferredApi.active': 1,
+      pendientes: { $cond: [
+        { $isArray: '$pendientes' }, { $map: { input: '$pendientes', in: true } },
+        { $map: { input: { $objectToArray: '$pendientes' }, as: 'entry', in: '$$entry.k' } }
+      ] }
+    } }).limit(50).toArray();
 
     for (const doc of docs) {
       if (!doc.pendientes || typeof doc.pendientes !== 'object' || !Object.keys(doc.pendientes).length ||
@@ -8027,7 +8249,8 @@ async function procesarTimeoutsPendientesConfirmacionApiMensajes() {
       const now = new Date();
       const scheduled = await col.updateOne(
         { _id: doc._id, estado: 'pendiente', pedidoAt: doc.pedidoAt,
-          pendientes: doc.pendientes,
+          pendientes: { $exists: true, $nin: [null, {}, []] },
+          pendientesUpdatedAt: doc.pendientesUpdatedAt ?? null,
           exclusionPermanente: { $ne: true }, 'deferredApi.active': { $ne: true } },
         { $set: { 'deferredApi.active': true, 'deferredApi.nextAt': now,
           'deferredApi.reason': 'solicitud_sin_respuesta_reintentar', 'deferredApi.updatedAt': now } }
@@ -8142,7 +8365,7 @@ async function guardarLoteRecibidoApiMensajes(unidades) {
     try {
       existente = await col.findOne(
         { _id: apiMensajesConfirmacionId(nroTel) },
-        { projection: { pendientes: 1, pedidoAt: 1, estado: 1 } }
+        { projection: require('./pending_document_reads').projection }
       );
     } catch (e) {
       try { EscribirLog('[API_MENSAJES] error leyendo deduplicacion nro=' + nroTel + ': ' + String(e?.message || e), 'error'); } catch {}
@@ -8168,7 +8391,7 @@ async function guardarLoteRecibidoApiMensajes(unidades) {
         }
         continue;
       }
-      set[`pendientes.${k}`] = {
+      const item = {
         key: k,
         tenantId: apiMensajesConfirmacionTenantId(),
         numeroFrom: apiMensajesConfirmacionNumeroFrom(),
@@ -8184,6 +8407,8 @@ async function guardarLoteRecibidoApiMensajes(unidades) {
         guardadoAt: now,
         updatedAt: now
       };
+      if (item.content) item.contentHuella = huellaDocumentoPendienteApiMensajes(nroTel, item);
+      set[`pendientes.${k}`] = item;
     }
     try {
       await col.updateOne(
@@ -8305,7 +8530,7 @@ async function recuperarDiferidosApiMensajes() {
     allowed: async () => String(localWsPanelState) === 'online' &&
       !await isWwebMessagesBlockedSafe() && (await getConsultaMensajesScheduleStatus()).allowed,
     process: async snapshot => {
-      const doc = require('./technical_exclusion').effectiveDocument(await col.findOne({ _id: snapshot._id }));
+      const doc = require('./technical_exclusion').effectiveDocument(await col.findOne({ _id: snapshot._id }, { projection: require('./pending_document_reads').projection }));
       if (!doc) return true;
       const items = pendientesConfirmacionApiMensajesArray(doc);
       if (!items.length) return true;
@@ -8320,8 +8545,8 @@ async function recuperarDiferidosApiMensajes() {
       const item = items.find(i => requiereConfirmacionPrioridadApiMensajes(i.prioridad)) || items[0];
       const permiso = await estadoConfirmacionApiMensajes(doc.nroTel, item.agente_id_desc_msj, item.prioridad);
       if (permiso.autorizado) {
-        await procesarPendientesDocConfirmacionApiMensajes(await col.findOne({ _id: doc._id }), 'E', 'recuperacion_diferida');
-        const latest = await col.findOne({ _id: doc._id });
+        await procesarPendientesDocConfirmacionApiMensajes(await col.findOne({ _id: doc._id }, { projection: require('./pending_document_reads').projection }), 'E', 'recuperacion_diferida');
+        const latest = await col.findOne({ _id: doc._id }, { projection: require('./pending_document_reads').projection });
         return !pendientesConfirmacionApiMensajesArray(latest).length;
       }
       return permiso.solicitudEnviada === true || permiso.motivo === 'pendiente';
@@ -8331,6 +8556,22 @@ async function recuperarDiferidosApiMensajes() {
       EscribirLog('[API_MENSAJES] recuperacion diferida pendiente nro=' + doc.nroTel, 'error');
     }
   });
+}
+
+const recuperarConfirmacionesBaileys = require('./baileys_pending_confirmations').createRecovery();
+
+async function pendingBaileysConfirmation(phone) {
+  if (api_mensajes_confirmacion_habilitada !== true || !isOwner || lastPolicyBlocked ||
+      localWsPanelState === 'paused' || getClientInfoUser() !== apiMensajesConfirmacionNumeroFrom()) return null;
+  const col = apiMensajesConfirmacionCollection();
+  if (!col) return null;
+  const pending = await col.findOne({ _id: apiMensajesConfirmacionId(phone), tenantId: apiMensajesConfirmacionTenantId(),
+    numeroFrom: apiMensajesConfirmacionNumeroFrom(), nroTel: phone, estado: 'pendiente',
+    exclusionPermanente: { $ne: true }, pendientes: { $exists: true, $ne: {} } },
+  { projection: { estado: 1, pedidoAt: 1, pedidoEnviadoAt: 1 } });
+  if (!pending || !apiMensajesConfirmacionSolicitudVigente(pending)) return null;
+  const since = new Date(pending.pedidoEnviadoAt || 0).getTime();
+  return since > 0 && since <= Date.now() ? { since } : null;
 }
 
 async function recuperarLotePersistidoApiMensajes() {
@@ -8343,11 +8584,28 @@ async function recuperarLotePersistidoApiMensajes() {
       numeroFrom: apiMensajesConfirmacionNumeroFrom(),
       pendientes: { $exists: true }
     };
+    if (client?.__transport === 'baileys' && api_mensajes_confirmacion_habilitada === true &&
+        await client.getState() === 'CONNECTED' && !lastPolicyBlocked &&
+        localWsPanelState !== 'paused' && !await isWwebMessagesBlockedSafe()) {
+      try {
+        await recuperarConfirmacionesBaileys({
+          collection: col, identity: { tenantId: baseQuery.tenantId, numeroFrom: baseQuery.numeroFrom }, client,
+          valid: apiMensajesConfirmacionSolicitudVigente, isOk: respuestaConfirmaApiMensajes,
+          isOptOut: body => respuestaCancelaApiMensajes(body) || respuestaBajaApiMensajes(body),
+          allowed: isIncomingClientAllowedLocal, acceptedFields: buildSetAceptadoConfirmacionApiMensajes,
+          onAccepted: (doc, reply) => EscribirLog('[API_MENSAJES_CONFIRMACION] OK recuperado de historial de Baileys, nro=' +
+            doc.nroTel + ' id=' + reply.id, 'event')
+        });
+      } catch (e) {
+        EscribirLog('[API_MENSAJES_CONFIRMACION] error recuperando respuestas del historial: ' + String(e?.message || e), 'error');
+      }
+    }
     // El backend remoto limita el tamaño de cada lectura. Consultar por estado
     // garantiza que los aceptados y los contactos nuevos no queden desplazados
     // por decenas de confirmaciones pendientes antiguas.
     const grupos = [];
-    grupos.push(await col.find({ ...baseQuery, estado: 'aceptado', pendientes: { $exists: true, $ne: {} } }).limit(10).toArray());
+    grupos.push(await col.find({ ...baseQuery, estado: 'aceptado', pendientes: { $exists: true, $ne: {} } },
+      { projection: require('./pending_document_reads').projection }).limit(10).toArray());
     const docsById = new Map();
     for (const grupo of grupos) {
       for (const doc of (Array.isArray(grupo) ? grupo : [])) {
@@ -8428,7 +8686,7 @@ async function recuperarLotePersistidoApiMensajes() {
         primerItem.prioridad
       );
       if (permiso.autorizado) {
-        const actualizado = await col.findOne({ _id: doc._id });
+        const actualizado = await col.findOne({ _id: doc._id }, { projection: require('./pending_document_reads').projection });
         await procesarPendientesDocConfirmacionApiMensajes(actualizado || doc, 'E', 'recuperacion_lote');
       }
     }
@@ -8566,7 +8824,7 @@ async function estadoLimiteDiarioApiMensajes(destinatario = '', soloMensajes = f
       numeroFrom: String(getApiMensajesNroTelFrom() || numero || ''),
       channelType: 'api_messages',
       'messages.at': { $gte: desde, $lt: hasta }
-    }, { projection: { contact: 1, messages: 1, windowStartedAt: 1 } }).toArray();
+    }, { projection: { contact: 1, 'messages.at': 1, 'messages.waMessageId': 1, windowStartedAt: 1 } }).toArray();
     if (!Array.isArray(docs)) throw new Error('contador_respuesta_invalida');
     const reales = new Set();
     const mensajes = new Set();
@@ -8664,7 +8922,7 @@ async function estadoLimiteNoContactosApiMensajes() {
       numeroFrom: getApiMensajesNroTelFrom(),
       solicitudDayKey: dayKey,
       contactoConocido: false
-    }).limit(limite).toArray();
+    }, { projection: { _id: 1 } }).limit(limite).toArray();
     const enviados = Array.isArray(docs) ? docs.length : 0;
     return { permitido: enviados < limite, limite, enviados, restantes: Math.max(0, limite - enviados), dayKey };
   } catch (e) {
@@ -8736,7 +8994,7 @@ async function estadoCircuitBreakerApiMensajes() {
       solicitudDayKey: dayKey,
       tipoDocumento: { $ne: 'metrica' },
       pedidoAt: { $lte: cutoff }
-    }).limit(500).toArray();
+    }, { projection: { estado: 1, motivoCancelacion: 1 } }).limit(500).toArray();
     const muestra = Array.isArray(docs) ? docs.length : 0;
     const sinRespuesta = (docs || []).filter(d => d?.estado === 'pendiente' || d?.motivoCancelacion === 'sin_respuesta_timeout').length;
     const ratio = muestra > 0 ? sinRespuesta / muestra : 0;
@@ -8805,23 +9063,22 @@ async function detectarOkConfirmacionApiMensajesEnChat(nroTel, doc) {
       if (m?.fromMe === true && !respuestaConfirmaApiMensajes(body)) continue;
 
       const msgMs = getWhatsappMessageTimestampMs(m);
-      if (pedidoMs && msgMs && msgMs < (pedidoMs - 5000)) continue;
+      if (!pedidoMs || !msgMs || msgMs < Math.floor(pedidoMs / 1000) * 1000) continue;
 
       const col = apiMensajesConfirmacionCollection();
       if (!col) return false;
       const now = new Date();
-      await col.updateOne(
-        { _id: doc._id || apiMensajesConfirmacionId(to) },
+      const accepted = await col.updateOne(
+        { _id: doc._id || apiMensajesConfirmacionId(to), estado: 'pendiente', pedidoAt: doc.pedidoAt, exclusionPermanente: { $ne: true } },
         {
           $set: {
             ...buildSetAceptadoConfirmacionApiMensajes(now, to, body),
            aceptadoPor: m?.fromMe ? 'whatsapp_web_from_me' : 'cliente',
             aceptadoSource: 'chat_history'
-          },
-          $setOnInsert: { createdAt: now }
-        },
-        { upsert: true }
+          }
+        }
       );
+      if (accepted?.matchedCount !== 1) return false;
 
       const log = '[API_MENSAJES_CONFIRMACION] OK detectado en chat de ' + to +
         ' texto=' + body +
@@ -8919,7 +9176,7 @@ async function estadoConfirmacionApiMensajes(nroTel, descripcion = '', prioridad
   const now = new Date();
   const _id = apiMensajesConfirmacionId(to);
   const reenviarMs = Math.max(0, Number(api_mensajes_confirmacion_reenviar_ms) || 0);
-  let doc = require('./technical_exclusion').effectiveDocument(await col.findOne({ _id }));
+  let doc = require('./technical_exclusion').effectiveDocument(await col.findOne({ _id }, { projection: { pendientes: 0, documentosEnviados: 0 } }));
   const solicitudVigente = apiMensajesConfirmacionSolicitudVigente(doc);
 
   if (doc?.exclusionPermanente === true) {
@@ -8979,7 +9236,7 @@ async function estadoConfirmacionApiMensajes(nroTel, descripcion = '', prioridad
   if (doc && doc.estado === 'pendiente') {
     const noValidaDetectada = await detectarNoValidaConfirmacionApiMensajesEnChat(to, doc);
     if (noValidaDetectada) {
-      doc = await col.findOne({ _id });
+      doc = await col.findOne({ _id }, { projection: { pendientes: 0, documentosEnviados: 0 } });
       await procesarPendientesConfirmacionApiMensajes([to], 'C', 'cancelar_cliente');
       return {
         autorizado: false,
@@ -8991,7 +9248,7 @@ async function estadoConfirmacionApiMensajes(nroTel, descripcion = '', prioridad
     }
     const okDetectado = await detectarOkConfirmacionApiMensajesEnChat(to, doc);
     if (okDetectado) {
-      doc = await col.findOne({ _id });
+      doc = await col.findOne({ _id }, { projection: { pendientes: 0, documentosEnviados: 0 } });
       await procesarPendientesConfirmacionApiMensajes([to], 'E', 'aceptado_chat_history');
       if (apiMensajesConfirmacionAceptada(doc)) {
         return { autorizado: true, motivo: 'aceptado_chat_history', doc };
@@ -9036,6 +9293,7 @@ async function estadoConfirmacionApiMensajes(nroTel, descripcion = '', prioridad
       }
       return safeSend(to + '@c.us', texto);
     });
+    const pedidoEnviadoAt = new Date();
     await recordApiMensajesBillingWindow(to, {
       sentMessage: sentConfirmacion,
       messageType: 'confirmation',
@@ -9052,7 +9310,8 @@ async function estadoConfirmacionApiMensajes(nroTel, descripcion = '', prioridad
           numeroFrom: getApiMensajesNroTelFrom(),
           nroTel: to,
           estado: 'pendiente',
-          pedidoAt: now,
+          pedidoAt: pedidoEnviadoAt,
+          pedidoEnviadoAt,
           pedidoTexto: texto,
           solicitudDayKey: arDatePartsForStats(now).dayKey,
           esContactoPropio: señales.esContactoPropio,
@@ -9116,41 +9375,25 @@ async function registrarRespuestaConfirmacionApiMensajes(message) {
     const now = new Date();
     const respuesta = bodyRaw;
     let matched = 0;
-    let acceptedPhone = phoneCandidates[0] || '';
+    const acceptedPhone = phoneCandidates[0] || '';
 
     const query = queryConfirmacionApiMensajesByPhones(phoneCandidates);
     if (query) {
+      const pending = { estado: 'pendiente', exclusionPermanente: { $ne: true }, pendientes: { $exists: true } };
+      if (message.__baileysRaw) {
+        const seconds = Number(message.__baileysRaw.messageTimestamp);
+        if (!Number.isFinite(seconds) || seconds <= 0 || seconds > Math.ceil(Date.now() / 1000)) return false;
+        pending.pedidoAt = { $lt: new Date((seconds + 1) * 1000) };
+      }
       const setData = buildSetAceptadoConfirmacionApiMensajes(now, acceptedPhone, respuesta);
       const upd = await col.updateMany(
-        { $and: [query, { estado: 'pendiente' }, { pendientes: { $exists: true } }] },
+        { $and: [query, pending] },
         {
           $set: setData,
           $setOnInsert: { createdAt: now }
         }
       );
       matched = Number(upd?.matchedCount || upd?.modifiedCount || 0);
-    }
-
-    // Si por LID no se pudo resolver el teléfono pero hay una única confirmación pendiente
-    // para este tenant/número, asociamos ese OK a esa pendiente. Evita que quede esperando
-    // cuando WhatsApp Web entrega @lid y no hay mapeo manual todavía.
-    if (!matched) {
-      const pending = await col.find({
-        tenantId: apiMensajesConfirmacionTenantId(),
-        numeroFrom: apiMensajesConfirmacionNumeroFrom(),
-        estado: 'pendiente'
-      }).sort({ pedidoAt: -1 }).limit(2).toArray();
-
-      if (pending.length === 1) {
-        acceptedPhone = onlyDigits(pending[0].nroTel || '');
-        await col.updateOne(
-          { _id: pending[0]._id },
-          {
-            $set: buildSetAceptadoConfirmacionApiMensajes(now, acceptedPhone, respuesta)
-          }
-        );
-        matched = 1;
-      }
     }
 
     if (!matched) {
@@ -9230,7 +9473,7 @@ async function registrarRespuestaNoValidaConfirmacionApiMensajes(message) {
         { estado: 'pendiente' },
         { pendientes: { $exists: true } }
       ]
-    }).limit(20).toArray();
+    }, { projection: require('./pending_document_reads').projection }).limit(20).toArray();
 
    const respuestaMs = getWhatsappMessageTimestampMs(message);
    const docsConPendientes = docsPendientes.filter((d) => {
@@ -9335,6 +9578,7 @@ async function enviarApiMensajesConPausa(nroTel, enviar, pendiente = null) {
       const delay = calcularDelayConsultaMensajesMs(apiMensajesUltimoNroEnviado, actual);
       if (delay > 0) await sleep(delay);
     }
+    await waitForSendHours();
     // Runs inside the send queue and reserves durably before any WhatsApp call.
     const limiteMensajes = Math.max(0, Math.floor(Number(tenantConfig?.api_mensajes_limite_mensajes_diario) || 0));
     if (limiteMensajes > 0) {
@@ -9446,12 +9690,15 @@ async function ConsultaApiMensajes(){
   consultaApiMensajesRunning = true;
 
   try {
+    // A live reply and an explicit recovery action use their own immediate path.
+    // These deadlines apply only to the background reconciliation pass.
+    let nextTimeoutScan = 0;
+    let nextRecoveryScan = 0;
+    let idlePollMs = 0;
     await sleep(1000);
+    await refreshRuntimeDomainConfig('ready');
 
     while (consulta_api_mensajes_habilitado === true) {
-      await refreshRuntimeDomainConfig('ready');
-
-      if (consulta_api_mensajes_habilitado !== true) break;
 
       if (String(localWsPanelState || '').toLowerCase() === 'paused' || lastPolicyBlocked === true) {
         try { console.log('[WAIT] ConsultaApiMensajes detenida: bot en pausa'); } catch {}
@@ -9482,17 +9729,10 @@ async function ConsultaApiMensajes(){
         return;
       }
 
-      await pollActionsOnce();
-      if (await isWwebMessagesBlockedSafe()) {
-        const waitMs = Math.max(5000, Number(devolver_seg_tele()) || 30000);
-        try { console.log('[WAIT] ConsultaApiMensajes pausada: bot en pausa, no consulta API'); } catch {}
-        try { EscribirLog('[WAIT] ConsultaApiMensajes pausada: bot en pausa, no consulta API', 'event'); } catch {}
-        await sleep(waitMs);
-        continue;
+      if (Date.now() >= nextTimeoutScan) {
+        await procesarTimeoutsPendientesConfirmacionApiMensajes();
+        nextTimeoutScan = Date.now() + 60000;
       }
-
-      await procesarTimeoutsPendientesConfirmacionApiMensajes();
-      await recuperarLotePersistidoApiMensajes();
 
       const horarioConsulta = await getConsultaMensajesScheduleStatus();
       logConsultaMensajesScheduleStatus(horarioConsulta);
@@ -9513,7 +9753,13 @@ async function ConsultaApiMensajes(){
         continue;
       }
 
-      await recuperarDiferidosApiMensajes();
+      if (Date.now() >= nextRecoveryScan) {
+        await recuperarDiferidosApiMensajes();
+        const recovery = await recuperarLotePersistidoApiMensajes();
+        // Keep draining useful work at the configured pace.
+        if (recovery?.procesadosOk > 0) idlePollMs = 0;
+        nextRecoveryScan = recovery?.procesadosOk > 0 ? 0 : Date.now() + 30000;
+      }
 
       const nroTelFrom = getApiMensajesNroTelFrom();
       if (!api2 || !api3 || !key || !nroTelFrom) {
@@ -9578,12 +9824,15 @@ async function ConsultaApiMensajes(){
           continue;
         }
 
-        if (!Array.isArray(jsonResp) || !jsonResp[0]) {
-          await sleep(Number(devolver_seg_tele()) || 30000);
+        const batch = Array.isArray(jsonResp) ? jsonResp[0] : null;
+        const unidadesRecibidas = prepararUnidadesApiMensajes(batch?.mensajes, batch?.destinatarios);
+        if (!unidadesRecibidas.length) {
+          const baseMs = Math.max(1000, Number(devolver_seg_tele()) || 30000);
+          idlePollMs = Math.max(baseMs, Math.min(30000, idlePollMs * 2));
+          await sleep(idlePollMs);
           continue;
         }
-
-        const unidadesRecibidas = prepararUnidadesApiMensajes(jsonResp[0].mensajes, jsonResp[0].destinatarios);
+        idlePollMs = 0;
         let persistenciaLote = { ok: false, duplicados: new Set(), asumibles: new Set(), inciertos: new Set() };
         while (!persistenciaLote.ok) {
           persistenciaLote = await guardarLoteRecibidoApiMensajes(unidadesRecibidas);
@@ -9964,6 +10213,7 @@ async function ConsultaApiMensajes(){
 
 function startConsultaApiMensajesIfEnabled(source = '') {
   try {
+    if (consultaApiMensajesRunning) return;
     if (consulta_api_mensajes_habilitado !== true) {
       console.log("ConsultaApiMensajes deshabilitado" + (source ? " source=" + source : ""));
       return;
@@ -10664,9 +10914,9 @@ async function enviar_mensajes_compra() {
           identificacion1: 'COMPRA_ADMIN_2'
         });
       } else {
-        await client.sendMessage(jid, msgCompraCliente, { sendSeen: false });
-        await client.sendMessage('5493462674128@c.us', msgCompraAdmin, { sendSeen: false });
-        await client.sendMessage('5493462541989@c.us', msgCompraAdmin, { sendSeen: false });
+        await safeSend(jid, msgCompraCliente, { sendSeen: false });
+        await safeSend('5493462674128@c.us', msgCompraAdmin, { sendSeen: false });
+        await safeSend('5493462541989@c.us', msgCompraAdmin, { sendSeen: false });
       }
 
       await compraEntregaConnection.query("update es_datos_entregas set observaciones = '*'");
@@ -12133,6 +12383,8 @@ client.on('message', async message => {
 
 client.on('ready', async () => {
   authFailureRecovery.reset();
+  startupBrowserRecoveryUsed = false;
+  try { delete process.env.ASISTO_STARTUP_BROWSER_RECOVERY_ATTEMPT; } catch {}
   clearAuthReadyWatchdog('ready');
   restartInFlight = false;
   console.log("listo ready....");
@@ -12708,6 +12960,12 @@ async function initializeWithRetry(clientInstance, maxRetries = 5) {
       await c.initialize();
       return true;
     } catch (e) {
+      if (i === 1 && isWwebJsEngine() && String(e?.message || e).includes('browser is already running')) {
+        const profile = getLocalAuthSessionDir(getWwebClientId());
+        const cleanup = await require('./orphan_chromium').recover(profile);
+        EscribirLog('[INIT_PROFILE_RECOVERY] ' + JSON.stringify(cleanup), 'event');
+        if (cleanup.recovered) { c = await recreateClientForRetry('orphan_profile_browser'); continue; }
+      }
        const detached = isDetachedFrameError(e);
       const ctx = isExecutionContextError(e);
       if (!detached && !ctx) throw e;

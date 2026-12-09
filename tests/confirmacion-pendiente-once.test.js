@@ -13,6 +13,7 @@ let sent = 0;
 let completed = false;
 const logs = [];
 const col = {
+  async findOne() { return null; },
   async updateOne(query, update) {
     if (query['pendientes.551_707.envioClaimedAt']) {
       if (claimed || completed) return { matchedCount: 0 };
@@ -24,6 +25,16 @@ const col = {
   }
 };
 const context = {
+  getConsultaMensajesScheduleStatus: async () => ({ allowed: true }),
+  estadoLimiteDiarioApiMensajes: async () => ({ permitido: true }),
+  huellaDocumentoPendienteApiMensajes: () => 'test-fingerprint',
+  envioDocumentoPorHuellaApiMensajes: async () => null,
+  marcarDocumentoPorHuellaApiMensajes: async () => true,
+  phoneValidationIdentity: phone => ({ nroTel: phone }),
+  client: { isRegisteredUser: async () => true },
+  tenantConfig: {},
+  browserTransportRecovery: require('../browser_transport_recovery'),
+  require: require('node:module').createRequire(path.join(__dirname, '..', 'app_asisto_ws.js')),
   apiMensajesConfirmacionCollection: () => col,
   pendientesConfirmacionApiMensajesArray: (doc) => [doc.pendientes['551_707']],
   buildUrlConfirmaApiMensajes: () => 'unused',
@@ -74,5 +85,48 @@ Promise.all([context.procesar(doc, 'E', 'ok'), context.procesar(doc, 'E', 'ok')]
     await context.procesar(doc, 'E', 'recovery');
     assert.equal(logs.filter((message) => message.includes('resultado incierto')).length, 1,
       'las revisiones repetidas no deben saturar el log');
+
+    // A projected snapshot has no file bytes. Check the dispatch path, including
+    // failure between listing a document and fetching the selected attachment.
+    const item = doc.pendientes['551_707'];
+    delete item.content;
+    item.contentDeferred = true;
+    item.contentHuella = 'test-fingerprint';
+    let payloadReads = 0;
+    let attachment = null;
+    col.findOne = async (query, options) => {
+      if (options?.projection?.phoneValidation) return null;
+      assert.equal(query._id, doc._id);
+      assert.equal(query.estado, 'aceptado');
+      assert.equal(query.exclusionPermanente.$ne, true);
+      assert.deepEqual(Object.keys(options.projection), ['pendientes.551_707']);
+      payloadReads++;
+      return attachment;
+    };
+    claimed = false;
+    await context.procesar(doc, 'E', 'recovery');
+    assert.equal(payloadReads, 0, 'una reserva incierta con huella no descarga el archivo');
+    delete item.envioClaimedAt;
+    context.getConsultaMensajesScheduleStatus = async () => ({ allowed: false });
+    await context.procesar(doc, 'E', 'recovery');
+    assert.equal(payloadReads, 0, 'el sondeo fuera de horario no descarga archivos');
+    context.getConsultaMensajesScheduleStatus = async () => ({ allowed: true });
+    await context.procesar(doc, 'E', 'ok');
+    assert.equal(payloadReads, 1);
+    assert.equal(claimed, false, 'un adjunto ausente no crea una reserva');
+    assert.equal(sent, 1, 'un adjunto ausente no dispara un envío de texto');
+    const stored = { ...item, content: 'AAAA' };
+    attachment = { pendientes: { '551_707': stored } };
+    let loaded = 0;
+    context.MessageMedia = class {
+      constructor(_mime, content, filename) {
+        assert.equal(content, stored.content);
+        assert.equal(filename, stored.content_nombre);
+        loaded++;
+      }
+    };
+    await Promise.all([context.procesar(doc, 'E', 'ok'), context.procesar(doc, 'E', 'ok')]);
+    assert.equal(loaded, 1);
+    assert.equal(sent, 2, 'la reserva sigue permitiendo un único envío del adjunto');
   })
   .catch((error) => { console.error(error); process.exitCode = 1; });
