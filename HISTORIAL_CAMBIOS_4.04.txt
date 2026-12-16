@@ -1,4 +1,8 @@
 ASISTO - AGENTE DE WHATSAPP
+v4.05.56 - 16/12/2026. Vuelta preparada al paquete 7.0.0-rc14 para
+             Agrocronos (AGC1-AGC5) si el piloto 7.2.3 afecta una sesion.
+             Restituye dependencias y adaptador de 4.05.54 sin borrar las
+             credenciales. El actualizador puede aplicarla hacia adelante.
 v4.05.55 - 16/12/2026. Version de prueba para Agrocronos (AGC1-AGC5).
              Actualiza Baileys 7.0.0-rc14 a 7.2.3 en la dependencia y en la
              instalacion automatica. Los reintentos leen solo mensajes del

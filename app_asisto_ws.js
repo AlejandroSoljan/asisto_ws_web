@@ -1,6 +1,6 @@
 /*script:app_asisto*/
-/*version: 4.05.55 16/12/2026   */
-const ASISTO_SCRIPT_VERSION = '4.05.55';
+/*version: 4.05.56 16/12/2026   */
+const ASISTO_SCRIPT_VERSION = '4.05.56';
 try {
   console.log(`[BOOT] app_asisto version=${ASISTO_SCRIPT_VERSION} file=${__filename} pid=${process.pid}`);
 } catch {}
@@ -178,7 +178,7 @@ let baileysModulePromise = null;
 let baileysInstallPromise = null;
 
 const BAILEYS_NPM_PACKAGE = 'baileys';
-const BAILEYS_NPM_VERSION = '7.2.3';
+const BAILEYS_NPM_VERSION = '7.0.0-rc14';
 
 
 function resolveInstalledBaileysEntry(packageName) {
@@ -262,8 +262,7 @@ async function importInstalledBaileysModule() {
     try {
       const mod = await import(packageName);
       try {
-        const packageVersion = require(`${packageName}/package.json`).version;
-        const msg = `[BAILEYS] módulo cargado package=${packageName} version=${packageVersion} entry=${entry}`;
+        const msg = `[BAILEYS] módulo cargado package=${packageName} entry=${entry}`;
         console.log(msg);
         if (typeof EscribirLog === 'function') EscribirLog(msg, 'event');
       } catch {}
@@ -503,7 +502,10 @@ class BaileysCompatClient extends EventEmitter {
       markOnlineOnConnect: false,
       syncFullHistory: false,
       emitOwnEvents: true,
-      getMessage: async (key) => this._getMessageForSocket(key)
+      getMessage: async (key) => {
+        const cached = this._findCachedRawMessage(key?.id);
+        return cached?.message || undefined;
+      }
     });
 
     this._socket = socket;
@@ -759,17 +761,6 @@ class BaileysCompatClient extends EventEmitter {
 
   _findCachedRawMessage(id) {
     return this._messageById.get(String(id || ''))?.raw || null;
-  }
-
-  _getMessageForSocket(key) {
-    if (!key?.id || !key.remoteJid) return undefined;
-    const remote = baileysToJid(key.remoteJid);
-    const chat = this._lidToPn.get(remote) || remote;
-    const serialized = baileysMessageIdSerialized(key, baileysToCompatJid(chat));
-    const cached = this._findCachedRawMessage(serialized) || this._findCachedRawMessage(key.id);
-    if (!cached || !!cached.key.fromMe !== !!key.fromMe) return undefined;
-    const cachedChat = baileysToJid(this._messageRemoteJid(cached));
-    return cachedChat === chat ? cached.message : undefined;
   }
 
   _findCachedWrappedMessage(id) {
