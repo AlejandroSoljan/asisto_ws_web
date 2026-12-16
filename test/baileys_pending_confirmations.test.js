@@ -35,6 +35,22 @@ function adapter() {
   return { ev, client };
 }
 
+test('el socket solo recupera mensajes del chat y sentido pedidos, incluido un LID conocido', () => {
+  const { client, ev } = adapter();
+  const otherChat = '5491100000009@s.whatsapp.net';
+  const lid = '77777@lid';
+  client._rememberLidMapping({ lid, pn: jid });
+  const inbound = raw('same-id', 'entrada', at, lid);
+  const outbound = raw('same-id', 'salida', at, jid, true);
+  const other = raw('same-id', 'otro chat', at, otherChat);
+  ev.emit('messages.upsert', { type: 'append', messages: [inbound, outbound, other] });
+  assert.equal(client._getMessageForSocket({ ...inbound.key, remoteJid: jid }), inbound.message);
+  assert.equal(client._getMessageForSocket(outbound.key), outbound.message);
+  assert.equal(client._getMessageForSocket(other.key), other.message);
+  assert.equal(client._getMessageForSocket({ ...other.key, fromMe: true }), undefined);
+  assert.equal(client._getMessageForSocket({ ...inbound.key, remoteJid: '999@lid' }), undefined);
+});
+
 test('el registro sólo aporta claves del chat y del período de la solicitud', async t => {
   const file = path.join(os.tmpdir(), 'asisto-' + require('node:crypto').randomUUID() + '.log');
   t.after(() => fs.unlinkSync(file));

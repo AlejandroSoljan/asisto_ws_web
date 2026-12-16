@@ -1,4 +1,12 @@
 ASISTO - AGENTE DE WHATSAPP
+v4.05.55 - 16/12/2026. Version de prueba para Agrocronos (AGC1-AGC5).
+             Actualiza Baileys 7.0.0-rc14 a 7.2.3 en la dependencia y en la
+             instalacion automatica. Los reintentos leen solo mensajes del
+             chat y del sentido (entrante o saliente) solicitados. El inicio
+             registra la version de Baileys realmente cargada. El piloto
+             conserva el motor Baileys y exige verificar el vinculo y la entrega
+             en la instalacion compartida de AGC. Pruebas: 80 con Node 24 y QR
+             temporal en Windows. No requiere migrar las credenciales.
 v4.05.54 - 09/12/2026. Dominios con confirmacion desactivada: recupera y
              envia adjuntos que quedaron pendientes en la cola, sin limitarse
              a marcar E en el API. Conserva contacto/historial, bajas, horarios,
