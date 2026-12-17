@@ -1,4 +1,12 @@
 ASISTO - AGENTE DE WHATSAPP
+v4.05.58 - 17/12/2026. AGC integra el piloto Baileys 7.2.3 con la rotacion
+             limitada de logs que llega a los otros clientes. Mantiene las
+             sesiones Baileys existentes y no limpia autenticacion.
+v4.05.57 - 17/12/2026. Limita app_asisto_event.log y app_asisto_error.log a
+             8 MiB por archivo activo y tres copias rotativas. Elimina las
+             copias mas antiguas, conserva la cola reciente de archivos ya
+             grandes y limita las entradas individuales. Aplica a todos los
+             dominios; no modifica el envio ni las politicas de WhatsApp.
 v4.05.55 - 16/12/2026. Version de prueba para Agrocronos (AGC1-AGC5).
              Actualiza Baileys 7.0.0-rc14 a 7.2.3 en la dependencia y en la
              instalacion automatica. Los reintentos leen solo mensajes del
