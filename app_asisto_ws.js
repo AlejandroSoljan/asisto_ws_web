@@ -1,6 +1,6 @@
 /*script:app_asisto*/
-/*version: 4.05.54 09/12/2026   */
-const ASISTO_SCRIPT_VERSION = '4.05.54';
+/*version: 4.05.57 17/12/2026   */
+const ASISTO_SCRIPT_VERSION = '4.05.57';
 try {
   console.log(`[BOOT] app_asisto version=${ASISTO_SCRIPT_VERSION} file=${__filename} pid=${process.pid}`);
 } catch {}
@@ -4372,6 +4372,12 @@ var signatures = {
 
 const logFilePath_event = path.join(__dirname, 'app_asisto_event.log');
 const logFilePath_error = path.join(__dirname, 'app_asisto_error.log');
+const LOG_FILE_MAX_BYTES = 8 * 1024 * 1024;
+const LOG_FILE_BACKUP_COUNT = 3;
+const LOG_ENTRY_MAX_BYTES = 256 * 1024;
+const LOG_LOCK_TIMEOUT_MS = 2000;
+const LOG_LOCK_STALE_MS = 30000;
+const logWriteQueues = new Map();
 
 EscribirLog(
   "inicio Script pid=" + process.pid +
@@ -13121,12 +13127,141 @@ function nowArgentinaISOWithOffset() {
 
 function EscribirLog(mensaje, tipo) {
   const timestamp = nowArgentinaISO(); // o nowArgentinaISOWithOffset()
-  const logMessage = `[${timestamp}] ${mensaje}\n`;
   const file = (tipo === 'event') ? logFilePath_event : logFilePath_error;
-
-  fs.appendFile(file, logMessage, (err) => {
-    if (err) {
-      console.error('Error al escribir en el archivo de log:', err);
-    }
+  const logMessage = `[${timestamp}] ${mensaje}\n`;
+  const previous = logWriteQueues.get(file) || Promise.resolve();
+  const task = previous
+    .catch(() => {})
+    .then(() => appendLogWithRetention(file, logMessage));
+  logWriteQueues.set(file, task);
+  void task.catch((err) => {
+    console.error('Error al escribir en el archivo de log:', err);
+  }).finally(() => {
+    if (logWriteQueues.get(file) === task) logWriteQueues.delete(file);
   });
+}
+
+async function appendLogWithRetention(file, logMessage) {
+  const data = makeBoundedLogEntry(logMessage);
+  const lockPath = `${file}.lock`;
+  const lockHandle = await acquireLogFileLock(lockPath);
+
+  try {
+    await trimLogFileToTail(file, LOG_FILE_MAX_BYTES);
+    const currentSize = await getLogFileSize(file);
+    if (currentSize + data.length > LOG_FILE_MAX_BYTES) {
+      await rotateLogFiles(file);
+      for (let index = 1; index <= LOG_FILE_BACKUP_COUNT; index++) {
+        await trimLogFileToTail(`${file}.${index}`, LOG_FILE_MAX_BYTES);
+      }
+    }
+
+    await fs.promises.appendFile(file, data);
+    if (await getLogFileSize(file) > LOG_FILE_MAX_BYTES) {
+      await trimLogFileToTail(file, LOG_FILE_MAX_BYTES);
+    }
+  } finally {
+    try { await lockHandle.close(); } catch {}
+    try { await fs.promises.unlink(lockPath); } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  }
+}
+
+function makeBoundedLogEntry(logMessage) {
+  const text = String(logMessage ?? '');
+  const full = Buffer.from(text, 'utf8');
+  if (full.length <= LOG_ENTRY_MAX_BYTES) return full;
+
+  const marker = `\n[LOG_ENTRY_TRUNCATED original_bytes=${full.length}]\n`;
+  const charsPerSide = Math.floor((LOG_ENTRY_MAX_BYTES - Buffer.byteLength(marker, 'utf8')) / 8);
+  return Buffer.from(`${text.slice(0, charsPerSide)}${marker}${text.slice(-charsPerSide)}`, 'utf8');
+}
+
+async function acquireLogFileLock(lockPath) {
+  const deadline = Date.now() + LOG_LOCK_TIMEOUT_MS;
+  while (true) {
+    try {
+      return await fs.promises.open(lockPath, 'wx');
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+
+      try {
+        const lockStat = await fs.promises.stat(lockPath);
+        if (Date.now() - lockStat.mtimeMs > LOG_LOCK_STALE_MS) {
+          await fs.promises.unlink(lockPath);
+          continue;
+        }
+      } catch (statErr) {
+        if (statErr?.code === 'ENOENT') continue;
+      }
+
+      if (Date.now() >= deadline) {
+        const timeoutError = new Error('log_rotation_lock_timeout');
+        timeoutError.code = 'LOG_LOCK_TIMEOUT';
+        throw timeoutError;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+}
+
+async function getLogFileSize(file) {
+  try {
+    return (await fs.promises.stat(file)).size;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return 0;
+    throw err;
+  }
+}
+
+async function trimLogFileToTail(file, maxBytes) {
+  const size = await getLogFileSize(file);
+  if (size <= maxBytes) return;
+
+  const handle = await fs.promises.open(file, 'r');
+  const tail = Buffer.allocUnsafe(maxBytes);
+  let bytesRead = 0;
+  try {
+    ({ bytesRead } = await handle.read(tail, 0, maxBytes, size - maxBytes));
+  } finally {
+    await handle.close();
+  }
+
+  const recentBytes = tail.subarray(0, bytesRead);
+  const firstNewline = recentBytes.indexOf(0x0A);
+  const recentRecords = recentBytes.subarray(firstNewline >= 0 ? firstNewline + 1 : 0);
+  const tempPath = `${file}.${process.pid}.${Date.now()}.trim.tmp`;
+  await fs.promises.writeFile(tempPath, recentRecords);
+  try {
+    await fs.promises.rename(tempPath, file);
+  } catch (err) {
+    if (!['EEXIST', 'EPERM', 'EACCES'].includes(err?.code)) throw err;
+    await fs.promises.unlink(file);
+    await fs.promises.rename(tempPath, file);
+  }
+}
+
+async function rotateLogFiles(file) {
+  await unlinkLogFileIfPresent(`${file}.${LOG_FILE_BACKUP_COUNT}`);
+  for (let index = LOG_FILE_BACKUP_COUNT - 1; index >= 1; index--) {
+    const source = `${file}.${index}`;
+    const destination = `${file}.${index + 1}`;
+    if (await getLogFileSize(source) === 0) continue;
+    await unlinkLogFileIfPresent(destination);
+    await fs.promises.rename(source, destination);
+  }
+
+  if (await getLogFileSize(file) > 0) {
+    await unlinkLogFileIfPresent(`${file}.1`);
+    await fs.promises.rename(file, `${file}.1`);
+  }
+}
+
+async function unlinkLogFileIfPresent(file) {
+  try {
+    await fs.promises.unlink(file);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
 }

@@ -1,4 +1,9 @@
 ASISTO - AGENTE DE WHATSAPP
+v4.05.57 - 17/12/2026. Limita app_asisto_event.log y app_asisto_error.log a
+             8 MiB por archivo activo y tres copias rotativas. Elimina las
+             copias mas antiguas, conserva la cola reciente de archivos ya
+             grandes y limita las entradas individuales. Aplica a todos los
+             dominios; no modifica el envio ni las politicas de WhatsApp.
 v4.05.54 - 09/12/2026. Dominios con confirmacion desactivada: recupera y
              envia adjuntos que quedaron pendientes en la cola, sin limitarse
              a marcar E en el API. Conserva contacto/historial, bajas, horarios,
