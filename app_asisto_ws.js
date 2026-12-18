@@ -1,6 +1,6 @@
 /*script:app_asisto*/
-/*version: 4.05.57 17/12/2026   */
-const ASISTO_SCRIPT_VERSION = '4.05.57';
+/*version: 4.05.58 18/12/2026   */
+const ASISTO_SCRIPT_VERSION = '4.05.58';
 try {
   console.log(`[BOOT] app_asisto version=${ASISTO_SCRIPT_VERSION} file=${__filename} pid=${process.pid}`);
 } catch {}
@@ -3448,6 +3448,7 @@ function clearRuntimeTimersForExit(reason = '') {
   try { if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; } } catch {}
   try { if (actionTimer) { clearInterval(actionTimer); actionTimer = null; } } catch {}
   try { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } } catch {}
+  try { clearAutomaticReconnect(String(reason || 'supervisor_exit')); } catch {}
   try { compraEntregaQueryStopRequested = true; } catch {}
   try { if (compraEntregaConnection && typeof compraEntregaConnection.close === 'function')  compraEntregaConnection.close(); } catch {}
   try { compraEntregaConnection = null; } catch {}
@@ -4150,6 +4151,10 @@ let fullProcessRestartInFlight = false;
 let authReadyWatchdogTimer = null;
 let authReadyWatchdogSeq = 0;
 const AUTH_READY_WATCHDOG_MS = Math.max(30000, Number(process.env.AUTH_READY_WATCHDOG_MS || 90000));
+let automaticReconnectTimer = null;
+let automaticReconnectAttempts = 0;
+const AUTOMATIC_RECONNECT_BASE_MS = Math.max(15000, Number(process.env.AUTOMATIC_RECONNECT_BASE_MS || 15000));
+const AUTOMATIC_RECONNECT_MAX_MS = Math.max(AUTOMATIC_RECONNECT_BASE_MS, Number(process.env.AUTOMATIC_RECONNECT_MAX_MS || 300000));
 var a = 0;
 var port = Number(process.env.PORT || 8002);
 var headless = true;
@@ -6317,11 +6322,21 @@ function clearAuthReadyWatchdog(reason = '') {
   } catch {}
 }
 
+function clearAutomaticReconnect(reason = '') {
+  try {
+    if (automaticReconnectTimer) {
+      clearTimeout(automaticReconnectTimer);
+      automaticReconnectTimer = null;
+    }
+  } catch {}
+}
+
 function resetClientRuntimeFlags(reason = '') {
   try { clientStarted = false; } catch {}
   try { startingNow = false; } catch {}
   try { authFailureHandling = false; } catch {}
   try { clearAuthReadyWatchdog(reason); } catch {}
+  try { clearAutomaticReconnect(reason); } catch {}
 }
 
 function quoteCmdArg(value) {
@@ -6481,6 +6496,54 @@ async function restartClientSession(reason = 'restart', waitMs = 6500) {
   }
 }
 
+function scheduleAutomaticReconnect(reason = 'connection_unavailable') {
+  if (automaticReconnectTimer || !isOwner || clearAuthInFlight || authFailureHandling || fullProcessRestartInFlight) return false;
+
+  const state = String(localWsPanelState || '').trim().toLowerCase();
+  if (!['starting', 'restarting', 'authenticated', 'disconnected'].includes(state)) return false;
+
+  const attempt = automaticReconnectAttempts + 1;
+  const exponent = Math.min(8, Math.max(0, attempt - 1));
+  const delay = Math.min(AUTOMATIC_RECONNECT_MAX_MS, AUTOMATIC_RECONNECT_BASE_MS * (2 ** exponent));
+  const reconnectReason = String(reason || 'connection_unavailable');
+  try {
+    const msg = `[AUTO_RECONNECT] programado attempt=${attempt} delayMs=${delay} state=${state} reason=${reconnectReason} authPreserved=true`;
+    EscribirLog(msg, 'event');
+    pushHistory('whatsapp_auto_reconnect', { status: 'scheduled', attempt, delayMs: delay, state, reason: reconnectReason, authPreserved: true }).catch(() => {});
+  } catch {}
+
+  automaticReconnectTimer = setTimeout(async () => {
+    automaticReconnectTimer = null;
+    try {
+      if (!isOwner || clearAuthInFlight || authFailureHandling || fullProcessRestartInFlight) return;
+
+      const currentState = String(localWsPanelState || '').trim().toLowerCase();
+      if (!['starting', 'restarting', 'authenticated', 'disconnected'].includes(currentState)) return;
+      if (currentState === 'online' || currentState === 'qr' || currentState === 'paused' || currentState === 'disabled') return;
+
+      // Another operator action or initializer may have repaired the session while
+      // this timer was waiting. Defer without consuming a retry in that case.
+      if (restartInFlight || startingNow) {
+        armAuthReadyWatchdog('auto_reconnect_deferred:' + reconnectReason, AUTH_READY_WATCHDOG_MS);
+        return;
+      }
+
+      automaticReconnectAttempts = attempt;
+      const msg = `[AUTO_RECONNECT] intento attempt=${attempt} state=${currentState} reason=${reconnectReason} authPreserved=true`;
+      try { EscribirLog(msg, 'error'); } catch {}
+      try { await pushHistory('whatsapp_auto_reconnect', { status: 'attempt', attempt, state: currentState, reason: reconnectReason, authPreserved: true }); } catch {}
+
+      const restarted = await restartClientSession('auto_reconnect:' + reconnectReason, 3500);
+      if (!restarted) scheduleAutomaticReconnect('retry_after_' + reconnectReason);
+    } catch (e) {
+      try { EscribirLog('[AUTO_RECONNECT] error: ' + String(e?.message || e) + ' authPreserved=true', 'error'); } catch {}
+      scheduleAutomaticReconnect('error_after_' + reconnectReason);
+    }
+  }, delay);
+  try { automaticReconnectTimer.unref(); } catch {}
+  return true;
+}
+
 function armAuthReadyWatchdog(source = 'authenticated', waitMs = AUTH_READY_WATCHDOG_MS) {
   clearAuthReadyWatchdog('rearm:' + String(source || ''));
   const seq = ++authReadyWatchdogSeq;
@@ -6492,14 +6555,14 @@ function armAuthReadyWatchdog(source = 'authenticated', waitMs = AUTH_READY_WATC
       authReadyWatchdogTimer = null;
 
       if (!isOwner) return;
-      if (localWsPanelState === 'online') return;
+      if (localWsPanelState === 'online' || localWsPanelState === 'qr' || localWsPanelState === 'paused' || localWsPanelState === 'disabled') return;
       if (restartInFlight) return;
 
-      const currentState = String(localWsPanelState || '');
+      const currentState = String(localWsPanelState || '').trim().toLowerCase();
       if (currentState !== 'authenticated' && currentState !== 'starting' && currentState !== 'restarting') return;
 
-      try { EscribirLog('[WATCHDOG] autenticado sin ready -> reiniciando (' + String(source || '') + ')', 'event'); } catch {}
-      await restartClientSession('watchdog_' + String(source || ''), 7000);
+      try { EscribirLog('[WATCHDOG] sin conexión lista; iniciar recuperación state=' + currentState + ' source=' + String(source || ''), 'event'); } catch {}
+      scheduleAutomaticReconnect('watchdog_' + String(source || ''));
     } catch (e) {
       try { EscribirLog('[WATCHDOG] error: ' + String(e?.message || e), 'error'); } catch {}
     }
@@ -6608,6 +6671,11 @@ async function startClientInitialize(options = {}) {
     try {
       await initializeWithRetry(client, 5);
       clientStarted = true;
+      // initialize() solo crea el socket en Baileys; no garantiza que WhatsApp
+      // haya abierto la sesión. Cubrir también el caso sin QR, close ni ready.
+      if (!['online', 'qr', 'paused', 'disabled'].includes(String(localWsPanelState || '').toLowerCase())) {
+        armAuthReadyWatchdog('socket_start');
+      }
     } catch (e) {
       clientStarted = false;
       console.log("Error al inicializar WhatsApp:", e?.message || e);
@@ -6645,6 +6713,9 @@ async function startClientInitialize(options = {}) {
       clearAuthReadyWatchdog('initialize_error');
       await updateLockStateSafe('disconnected');
       await pushHistory('initialize_failed', { reason: String(e?.message || e).slice(0,600), stack: String(e?.stack || '').slice(0,1800), authPreserved: true });
+      if (isOwner && !browserRecoveryScheduled && !clearAuthInFlight && !fullProcessRestartInFlight) {
+        scheduleAutomaticReconnect('initialize_error');
+      }
     }
 
   } finally {
@@ -12426,6 +12497,8 @@ client.on('message', async message => {
 
 client.on('ready', async () => {
   authFailureRecovery.reset();
+  automaticReconnectAttempts = 0;
+  clearAutomaticReconnect('ready');
   startupBrowserRecoveryUsed = false;
   try { delete process.env.ASISTO_STARTUP_BROWSER_RECOVERY_ATTEMPT; } catch {}
   clearAuthReadyWatchdog('ready');
@@ -12457,6 +12530,7 @@ client.on('ready', async () => {
 
 client.on('qr', (qr) => {
   clearAuthReadyWatchdog('qr');
+  clearAutomaticReconnect('qr');
  // Al entrar en QR ya no hay sesión lista: limpiar nro anterior para no consultar API saliente con un número viejo.
   telefono_qr = "";
   console.log('QR RECEIVED', qr);
@@ -12504,6 +12578,7 @@ client.on('auth_failure', async function(session) {
   EscribirLog('Error 04 - Chatbot error Auth failure: ' + authFailureReason, 'error');
   updateLockStateSafe('auth_failure').catch(()=>{});
   clearAuthReadyWatchdog('auth_failure');
+  clearAutomaticReconnect('auth_failure');
 
   if (!isOwner || clearAuthInFlight || fullProcessRestartInFlight) return;
   try {
@@ -12551,14 +12626,9 @@ client.on('disconnected', async (reason) => {
     return;
   }
 
-  // Solo reintenta si esta PC sigue siendo owner del lock.
-  if (isOwner) {
-    setTimeout(() => {
-      if (isOwner && !clientStarted && !restartInFlight && !clearAuthInFlight && !fullProcessRestartInFlight && !startingNow) {
-        restartClientSession('disconnected', 7000).catch(() => {});
-      }
-    }, 2500);
-  }
+  // Solo reintenta si esta PC sigue siendo owner del lock. Backoff compartido
+  // con el watchdog para que los cortes repetidos no provoquen reinicios rápidos.
+  if (isOwner) scheduleAutomaticReconnect('disconnected:' + String(reason || 'unknown'));
 });
 
 

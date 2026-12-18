@@ -1,4 +1,9 @@
 ASISTO - AGENTE DE WHATSAPP
+v4.05.58 - 18/12/2026. Evita que WhatsApp quede indefinidamente en starting:
+             el watchdog cubre la apertura inicial del socket y los reintentos
+             por desconexión usan backoff de 15 s hasta 5 min. QR, online,
+             pausa y baja detienen el reintento; conserva la autenticación y
+             registra cada recuperación. Impacto: todos los dominios.
 v4.05.57 - 17/12/2026. Limita app_asisto_event.log y app_asisto_error.log a
              8 MiB por archivo activo y tres copias rotativas. Elimina las
              copias mas antiguas, conserva la cola reciente de archivos ya
